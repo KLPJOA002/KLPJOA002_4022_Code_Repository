@@ -9,6 +9,18 @@ Expected input layout:
                                           /<Session_rx_ay>.db3
                                           /imu_a<y>.csv
 
+Handheld captures (rs_handheld) are also supported:
+    <Session>/<Session>.db3                 (one recording for all captures)
+             /scan_info.txt                 (session settings, incl. intrinsics)
+             /<Session>_c<N>/<Session>_c<N>.ply
+                            /<Session>_c<N>_detections.csv   (capture frame only)
+                            /imu_c<N>.csv
+  The .db3 may be either a ROS1 bag (older recordings) or a SQLite rosbag2
+  file (newer librealsense). If no .db3 is available the colour intrinsics
+  are read from scan_info.txt instead. Each capture's detections hold only
+  its own frame, so --frame-window has no effect there (the camera moves
+  between captures, so other frames wouldn't line up anyway).
+
 Usage:
     python3 crop_pointclouds.py <session_dir> <output_dir>
 
@@ -28,7 +40,7 @@ Automatic crop (tried first for every file):
       on a diagonal, and which side of them the square lies on.
     - Cloud points are mapped back to colour-image pixels using the colour
       camera intrinsics read from the scan's .db3 recording (any .db3 in the
-      session is used if the scan's own one is missing).
+      session is used if the scan's own one is missing, then scan_info.txt).
 
   A preview window shows the kept points in colour, the removed points
   dimmed, and the crop boundary in green:
@@ -80,6 +92,7 @@ import argparse
 import csv
 import re
 import shutil
+import sqlite3
 import struct
 import sys
 from collections import Counter, defaultdict
@@ -238,11 +251,71 @@ def _parse_camera_info(data):
 
 
 def read_color_intrinsics(bag_path: Path):
-    """Read the colour stream's camera_info from a librealsense recording
-    (the .db3 files are ROS1 bags). Returns Intrinsics or None."""
+    """Read the colour stream's camera_info from a librealsense recording.
+    Rig sessions (rs_marker) wrote ROS1 bags; newer librealsense recordings
+    (rs_handheld) are SQLite rosbag2 files. Returns Intrinsics or None."""
     with open(bag_path, "rb") as f:
-        if not f.read(13).startswith(b"#ROSBAG V2.0"):
+        magic = f.read(16)
+    if magic.startswith(b"#ROSBAG V2.0"):
+        return _read_color_intrinsics_ros1(bag_path)
+    if magic.startswith(b"SQLite format 3"):
+        return _read_color_intrinsics_rosbag2(bag_path)
+    return None
+
+
+def _parse_intrinsics_string(text):
+    """Intrinsics from librealsense's rosbag2 camera_info string:
+    'width=..;height=..;fx=..;ppx=..;fy=..;ppy=..;model=..;coeffs=k1,..,k3'."""
+    fields = dict(item.split("=", 1) for item in text.split(";") if "=" in item)
+    coeffs = tuple(float(v) for v in fields.get("coeffs", "").split(",") if v.strip())
+    coeffs = (coeffs + (0.0,) * 5)[:5]
+    return Intrinsics(int(fields["width"]), int(fields["height"]), float(fields["fx"]),
+                      float(fields["fy"]), float(fields["ppx"]), float(fields["ppy"]),
+                      coeffs, fields.get("model", "").strip())
+
+
+def _read_color_intrinsics_rosbag2(bag_path: Path):
+    db = sqlite3.connect(f"file:{bag_path}?mode=ro&immutable=1", uri=True)
+    try:
+        row = db.execute("SELECT id FROM topics WHERE name LIKE '%/Color_0/camera_info' "
+                         "ORDER BY id LIMIT 1").fetchone()
+        if row is None:
             return None
+        row = db.execute("SELECT data FROM messages WHERE topic_id=? LIMIT 1", row).fetchone()
+    finally:
+        db.close()
+    if row is None:
+        return None
+    data = bytes(row[0])
+    # CDR std_msgs/String: 4-byte encapsulation header, uint32 length, chars + NUL.
+    little = data[1] == 1
+    (n,) = struct.unpack_from("<I" if little else ">I", data, 4)
+    text = data[8:8 + n].rstrip(b"\x00").decode()
+    return _parse_intrinsics_string(text)
+
+
+def read_scan_info_intrinsics(info_path: Path):
+    """Colour intrinsics from a scan_info.txt ('stream.Color: ... WxH' and
+    'stream.Color.intrinsics: fx=.. fy=.. ppx=.. ppy=.. model=.. coeffs=..'),
+    or None if it doesn't have them."""
+    size = params = None
+    for line in info_path.read_text(errors="replace").splitlines():
+        if line.startswith("stream.Color:"):
+            m = re.search(r"(\d+)x(\d+)\s*$", line)
+            if m:
+                size = (int(m.group(1)), int(m.group(2)))
+        elif line.startswith("stream.Color.intrinsics:"):
+            params = line.split(":", 1)[1]
+    if size is None or params is None:
+        return None
+    # Keys are space-separated, but the model name itself contains spaces.
+    fields = dict(re.findall(r"(\w+)=(.*?)(?=\s+\w+=|$)", params.strip()))
+    fields.update(width=str(size[0]), height=str(size[1]))
+    return _parse_intrinsics_string(";".join(f"{k}={v}" for k, v in fields.items()))
+
+
+def _read_color_intrinsics_ros1(bag_path: Path):
+    with open(bag_path, "rb") as f:
         f.seek(0, 2)
         size = f.tell()
         f.seek(13)
@@ -267,17 +340,26 @@ _intrinsics_cache = {}
 
 def find_color_intrinsics(ply_path: Path, input_dir: Path):
     """Intrinsics from the scan's own .db3, else from any other .db3 in the
-    session (same camera and stream settings)."""
+    session (same camera and stream settings), else from a scan_info.txt in
+    the scan folder or one of its parents up to input_dir (rs_handheld writes
+    them at session level), so cropping works without the recording."""
     candidates = sorted(ply_path.parent.glob("*.db3"))
     candidates += [p for p in sorted(input_dir.rglob("*.db3")) if p not in candidates]
-    for bag in candidates:
-        if bag not in _intrinsics_cache:
+    readers = [(bag, read_color_intrinsics) for bag in candidates]
+    folder = ply_path.parent
+    while True:
+        readers.append((folder / "scan_info.txt", read_scan_info_intrinsics))
+        if folder == input_dir or folder.parent == folder or input_dir not in folder.parents:
+            break
+        folder = folder.parent
+    for path, reader in readers:
+        if path not in _intrinsics_cache:
             try:
-                _intrinsics_cache[bag] = read_color_intrinsics(bag)
-            except (OSError, struct.error, KeyError, UnicodeDecodeError):
-                _intrinsics_cache[bag] = None
-        if _intrinsics_cache[bag] is not None:
-            return _intrinsics_cache[bag], bag
+                _intrinsics_cache[path] = reader(path) if path.is_file() else None
+            except (OSError, struct.error, KeyError, ValueError, UnicodeDecodeError, sqlite3.Error):
+                _intrinsics_cache[path] = None
+        if _intrinsics_cache[path] is not None:
+            return _intrinsics_cache[path], path
     return None, None
 
 
@@ -706,7 +788,7 @@ def compute_auto_crop(pcd, ply_path: Path, input_dir: Path, layout: TagLayout, a
 
     intr, bag = find_color_intrinsics(ply_path, input_dir)
     if intr is None:
-        raise AutoCropError("no .db3 recording with colour intrinsics found")
+        raise AutoCropError("no colour intrinsics found (.db3 recording or scan_info.txt)")
     points = np.asarray(pcd.points)
     intr, residual = match_intrinsics_to_cloud(intr, points)
     if residual > MAX_GRID_RESIDUAL_PX:
@@ -828,7 +910,7 @@ def write_tag_sidecar(ply_path: Path, pcd, input_dir: Path, out_dir: Path):
         return
     intr, bag = find_color_intrinsics(ply_path, input_dir)
     if intr is None:
-        print("    Tag sidecar: no .db3 recording with colour intrinsics, skipping.")
+        print("    Tag sidecar: no colour intrinsics (.db3 or scan_info.txt), skipping.")
         return
     points = np.asarray(pcd.points)
     intr, residual = match_intrinsics_to_cloud(intr, points)

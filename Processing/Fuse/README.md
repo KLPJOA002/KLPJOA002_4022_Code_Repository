@@ -553,6 +553,41 @@ python3 crop_pointclouds.py <session> <cropped_out> --tags-only   # backfill
 windows — use it on folders cropped before the sidecar existed (point
 `<cropped_out>` at the same output root so the files land beside the crops).
 
+## Handheld captures (`rs_handheld`)
+
+`--sessions` also reads handheld sessions recorded with `Capture/rs_handheld`:
+no rig, one recording, one `<session>_c<N>` folder per SPACE press. A folder is
+treated as handheld when its immediate subfolders match `<session>_c<N>`
+(`capture_pattern` in a rig config) and hold a PLY. Both layouts work:
+
+```
+<session>/<session>_c<N>/<session>_c<N>.ply            raw capture
+<dir>/<session>_c<N>/<session>_c<N>_cropped.ply        crop_pointclouds.py output (flat)
+```
+
+Labels are `c1`, `c2`, ... (so `--scans c1,c3` works with `--load-poses`), and
+captures run in capture-number order. The capture that decoded the most tags
+(`tags_decoded` in its `scan_info.txt`; ties go to the lowest number) is moved
+to the front, because the first scan is the reference frame and tag chaining
+starts from its tags. The accelerometer reading in `imu_c<N>.csv` is loaded
+but not used for alignment yet.
+
+A handheld capture has no rotation group, tilt or initial guess. So tilt
+calibration and rotation direction are skipped (`--rotation-axis` etc. do
+nothing), and each capture is placed by its tags in a full 6-DOF fit, or by
+FPFH if it has none, then ICP and fusion as usual:
+
+```bash
+./fuse_scans -o hh.ply --sessions <Handheld_Cropped> --tag-only --no-roi --no-gui \
+    --save-poses hh_poses.json --qc hh_qc.json
+```
+
+Prefer `--tag-only` over `--tag-align` here. Between captures the camera turns
+freely about the view axis, and on a sand surface FPFH often lands 90-180 deg
+off. With `--tag-align` the tags still win, but every such capture gets flagged
+`tag_disagreement`. `--tag-only` uses only the tag pose and leaves a capture the
+tags can't place as coarse-failed. Don't mix it with a guessed pose.
+
 ## Other input modes
 
 Flat list, no folder structure, no known poses:

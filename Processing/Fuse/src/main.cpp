@@ -19,6 +19,13 @@
 // reference frame and others come in ascending |tilt|, which registers far
 // more reliably than arbitrary order).
 //
+// Handheld captures (rs_handheld) are also accepted: a session folder holding
+//   <session>/<session>_c<N>/<...>.ply      (raw), or the crop output's
+//   <dir>/<session>_c<N>/<...>_cropped.ply  (flat)
+// Captures carry no rig metadata, so tilt calibration and rotation direction
+// are skipped and each capture is placed by its tags (--tag-align/--tag-only)
+// or by feature matching, then ICP as usual.
+//
 // Add --tilt-axis x|y|z and/or --rotation-axis x|y|z if you know which axes
 // your rig tilts/rotates about; this turns each subfolder's parsed angle
 // into an initial-guess rotation fed to ICP directly, instead of relying on
@@ -38,6 +45,7 @@
 // through with no review (headless batch); see visualizer.h for the
 // review controls.
 
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -73,7 +81,10 @@ void printUsage(const char* prog)
         "Options:\n"
         "  -o <path>            output fused PLY (required)\n"
         "  --sessions <dirs...> session folders; each contains tilt subfolders,\n"
-        "                       each holding one PLY (see header comment in main.cpp)\n"
+        "                       each holding one PLY (see header comment in main.cpp).\n"
+        "                       Handheld (rs_handheld) folders holding <session>_c<N>\n"
+        "                       capture folders are also accepted - raw or cropped;\n"
+        "                       the rig stages are skipped, use --tag-align/--tag-only\n"
         "  --manifest <path>    flat list with optional known tx ty tz qx qy qz qw poses\n"
         "  --rig-config <path>  load tilt/rotation axis, sign, and step from a text\n"
         "                       file (key = value per line) - the way to tune rig\n"
@@ -113,6 +124,9 @@ void printUsage(const char* prog)
         "                       *_detections.csv (needs scan_info.txt beside the PLY);\n"
         "                       scored against the usual seed / feature match, and the\n"
         "                       better fit is kept\n"
+        "  --tag-only           coarse-align from the tags ALONE (implies --tag-align):\n"
+        "                       no rig seed, no FPFH. A scan the tags cannot place is\n"
+        "                       left coarse-failed instead of getting a guessed pose\n"
         "  --tag-min-shared <n> tags a scan must share with those already placed before\n"
         "                       a tag pose is tried (default 1)\n"
         "  --tag-max-rmse <m>   reject a tag fit whose corners disagree by more than\n"
@@ -216,6 +230,7 @@ int main(int argc, char** argv)
     bool calibrate_tilt = true;
     bool use_imu_tilt = true;
     bool tag_align = false;
+    bool tag_only = false;
     std::optional<int> tag_min_shared;
     std::optional<double> tag_max_rmse;
     ReconcileParams reconcile_params;
@@ -330,6 +345,11 @@ int main(int argc, char** argv)
         }
         else if (arg == "--tag-align")
         {
+            tag_align = true;
+        }
+        else if (arg == "--tag-only")
+        {
+            tag_only = true;
             tag_align = true;
         }
         else if (arg == "--tag-min-shared" && i + 1 < argc)
@@ -596,6 +616,9 @@ int main(int argc, char** argv)
                   << " - registration is skipped\n";
     }
 
+    const bool all_handheld = !scans.empty() &&
+        std::all_of(scans.begin(), scans.end(), [](const ScanInput& s) { return s.handheld; });
+
     if (scans.size() < 2)
     {
         std::cerr << "Need at least 2 scans to fuse (found " << scans.size() << ").\n";
@@ -610,6 +633,7 @@ int main(int argc, char** argv)
     if (tilt_pivot_range) params.tilt_pivot_search_range = *tilt_pivot_range;
     if (scan_voxel) params.voxel_leaf_size = *scan_voxel;
     params.use_tag_alignment = tag_align;
+    params.tag_only = tag_only;
     if (tag_min_shared) params.tag_min_shared = *tag_min_shared;
     if (tag_max_rmse) params.tag_max_fit_rmse = *tag_max_rmse;
     if (!load_poses_path.empty())
@@ -721,7 +745,15 @@ int main(int argc, char** argv)
                     }
                     if (session.countContributing() == 0)
                         throw std::runtime_error("No scans could be loaded.");
-                    stage = Stage::CalibrateTilt;
+                    if (all_handheld)
+                    {
+                        std::cout << "[handheld] no rig: skipping tilt calibration and rotation direction\n";
+                        stage = Stage::CoarseBatch;
+                    }
+                    else
+                    {
+                        stage = Stage::CalibrateTilt;
+                    }
                     break;
 
                 case Stage::CalibrateTilt:

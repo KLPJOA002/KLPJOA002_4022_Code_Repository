@@ -42,6 +42,16 @@ struct DiscoveryOptions
     // ascending |tilt| — this tends to be much easier for registration
     // than fusing in arbitrary directory-listing order.
     bool reorder_by_tilt = true;
+
+    // --- Handheld captures (rs_handheld), no rig ---
+    //
+    // Matches a capture folder's name: group 1 is the session id, group 2
+    // the capture number, e.g. "20261130_170315_c7". A --sessions folder
+    // whose immediate subfolders match (and hold a PLY) is read as handheld:
+    // either a raw session (<session>/<session>_c<N>/) or a flat crop output
+    // (<dir>/<session>_c<N>/). Handheld scans get no rotation group, no tilt
+    // and no initial guess - tags or feature matching must place them.
+    std::string capture_pattern = R"(^(.*)_c([0-9]+)$)";
 };
 
 // Loads key=value pairs from a simple text config file into `opts`,
@@ -54,7 +64,10 @@ struct DiscoveryOptions
 // rerun. Returns false (and logs why) if the file couldn't be read.
 bool loadRigConfigFile(const std::string& path, DiscoveryOptions& opts);
 
-// Walks each session directory two levels deep - rotation subfolders, then
+// Walks each session directory. Handheld sessions (capture folders matching
+// opts.capture_pattern) are read one level deep, captures in numeric order
+// with the one that decoded the most tags moved to the front (it becomes the
+// reference that tag chaining starts from). Rig sessions are read two levels deep - rotation subfolders, then
 // tilt subfolders inside each of those - and locates the single PLY file
 // inside each tilt subfolder (preferring "<tilt_folder_name>.ply", falling
 // back to whichever .ply file is present if there's exactly one). Expects:

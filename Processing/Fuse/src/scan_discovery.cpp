@@ -54,11 +54,12 @@ bool findPlyInFolder(const fs::path& folder, const std::string& folder_name, fs:
 
 // Reads the accelerometer sample the capture wrote beside the PLY:
 //   frame,timestamp_ms,accel_x,accel_y,accel_z,gyro_x,gyro_y,gyro_z
-// Prefers "imu_a<tilt>.csv", falling back to any single "imu_*.csv".
-bool readGravityFromImuCsv(const fs::path& folder, int tilt_degrees,
+// Prefers `preferred_name` ("imu_a<tilt>.csv" on the rig, "imu_c<N>.csv"
+// handheld), falling back to any single "imu_*.csv".
+bool readGravityFromImuCsv(const fs::path& folder, const std::string& preferred_name,
                             Eigen::Vector3f& out_gravity)
 {
-    fs::path path = folder / ("imu_a" + std::to_string(tilt_degrees) + ".csv");
+    fs::path path = folder / preferred_name;
     if (!fs::exists(path))
     {
         std::vector<fs::path> candidates;
@@ -99,6 +100,63 @@ bool readGravityFromImuCsv(const fs::path& folder, int tilt_degrees,
         return false;
     }
     return true;
+}
+
+// "tags_decoded: <n>" from an rs_handheld capture's scan_info.txt, or -1.
+int readTagsDecoded(const fs::path& folder)
+{
+    std::ifstream file(folder / "scan_info.txt");
+    std::string line;
+    const std::string key = "tags_decoded:";
+    while (std::getline(file, line))
+    {
+        if (line.rfind(key, 0) != 0) continue;
+        try { return std::stoi(line.substr(key.size())); }
+        catch (const std::exception&) { return -1; }
+    }
+    return -1;
+}
+
+// Handheld captures directly under `dir` (folders matching capture_regex that
+// hold a PLY), in capture-number order. Empty if `dir` is not handheld.
+std::vector<ScanInput> discoverHandheldCaptures(const fs::path& dir, const std::regex& capture_regex)
+{
+    std::vector<ScanInput> scans;
+    for (const auto& entry : fs::directory_iterator(dir))
+    {
+        if (!entry.is_directory()) continue;
+        const std::string name = entry.path().filename().string();
+        std::smatch m;
+        if (!std::regex_match(name, m, capture_regex) || m.size() < 3) continue;
+
+        fs::path ply_path;
+        if (!findPlyInFolder(entry.path(), name, ply_path))
+        {
+            std::cerr << "  [!] No .ply found in " << entry.path() << " - skipping\n";
+            continue;
+        }
+
+        ScanInput scan;
+        scan.ply_path       = ply_path.string();
+        scan.session_name   = m[1].str();
+        scan.subfolder_name = name;
+        scan.handheld       = true;
+        scan.capture_index  = std::stoi(m[2].str());
+
+        Eigen::Vector3f gravity;
+        if (readGravityFromImuCsv(entry.path(), "imu_c" + m[2].str() + ".csv", gravity))
+        {
+            scan.gravity = gravity;
+            scan.has_gravity = true;
+        }
+        scans.push_back(std::move(scan));
+    }
+
+    std::sort(scans.begin(), scans.end(), [](const ScanInput& a, const ScanInput& b) {
+        if (a.session_name != b.session_name) return a.session_name < b.session_name;
+        return a.capture_index < b.capture_index;
+    });
+    return scans;
 }
 
 RigAxis parseAxisToken(const std::string& raw)
@@ -185,6 +243,7 @@ bool loadRigConfigFile(const std::string& path, DiscoveryOptions& opts)
         else if (key == "rotation_pattern") opts.rotation_pattern = value;
         else if (key == "compose_tilt_first") opts.rig.compose_tilt_first = parseBool(value, opts.rig.compose_tilt_first);
         else if (key == "reorder_by_tilt") opts.reorder_by_tilt = parseBool(value, opts.reorder_by_tilt);
+        else if (key == "capture_pattern") opts.capture_pattern = value;
         else if (key == "imu_frame")
         {
             Eigen::Vector3f unused;
@@ -208,7 +267,9 @@ std::vector<ScanInput> discoverScansFromSessions(const std::vector<std::string>&
 {
     std::regex tilt_regex(opts.tilt_pattern, std::regex::icase);
     std::regex rotation_regex(opts.rotation_pattern, std::regex::icase);
+    std::regex capture_regex(opts.capture_pattern, std::regex::icase);
     std::vector<ScanInput> scans;
+    std::vector<ScanInput> handheld;
 
     for (const auto& session_dir_str : session_dirs)
     {
@@ -221,6 +282,16 @@ std::vector<ScanInput> discoverScansFromSessions(const std::vector<std::string>&
         std::string session_name = session_dir.filename().string();
         if (session_name.empty()) // handles a trailing slash
             session_name = session_dir.parent_path().filename().string();
+
+        // Handheld (rs_handheld) captures: one level, no rig metadata.
+        auto captures = discoverHandheldCaptures(session_dir, capture_regex);
+        if (!captures.empty())
+        {
+            std::cout << "[discover] " << session_name << ": found " << captures.size()
+                      << " handheld capture(s) in " << session_dir_str << "\n";
+            for (auto& c : captures) handheld.push_back(std::move(c));
+            continue;
+        }
 
         float rotation_sign = opts.rig.rotation_sign;
         // Match against either the plain session name (its directory's
@@ -330,12 +401,12 @@ std::vector<ScanInput> discoverScansFromSessions(const std::vector<std::string>&
                 scan.has_rotation     = have_rotation;
 
                 Eigen::Vector3f gravity;
+                const int imu_tilt = static_cast<int>(std::lround(
+                    [&]{ std::smatch m;
+                         return std::regex_search(tilt_folder_name, m, tilt_regex) && m.size() > 1
+                             ? std::stod(m[1].str()) : 0.0; }()));
                 if (readGravityFromImuCsv(tilt_entry.path(),
-                                            static_cast<int>(std::lround(
-                                                [&]{ std::smatch m;
-                                                     return std::regex_search(tilt_folder_name, m, tilt_regex) && m.size() > 1
-                                                         ? std::stod(m[1].str()) : 0.0; }())),
-                                            gravity))
+                                            "imu_a" + std::to_string(imu_tilt) + ".csv", gravity))
                 {
                     scan.gravity = gravity;
                     scan.has_gravity = true;
@@ -407,6 +478,30 @@ std::vector<ScanInput> discoverScansFromSessions(const std::vector<std::string>&
                           });
     }
 
+    if (!handheld.empty())
+    {
+        // The first scan becomes the reference, and tag chaining starts from
+        // its tags - so lead with the capture that decoded the most (ties:
+        // lowest capture number). Only when no rig scan already leads.
+        if (scans.empty())
+        {
+            size_t best = 0;
+            int best_tags = -1;
+            for (size_t i = 0; i < handheld.size(); ++i)
+            {
+                const int n = readTagsDecoded(fs::path(handheld[i].ply_path).parent_path());
+                if (n > best_tags) { best_tags = n; best = i; }
+            }
+            if (best != 0)
+            {
+                std::rotate(handheld.begin(), handheld.begin() + best, handheld.begin() + best + 1);
+                std::cout << "[discover] reference: " << handheld.front().label() << " ("
+                          << best_tags << " tags decoded)\n";
+            }
+        }
+        for (auto& h : handheld) scans.push_back(std::move(h));
+    }
+
     return scans;
 }
 
@@ -418,6 +513,9 @@ void printDiscoveredScans(const std::vector<ScanInput>& scans)
         const auto& s = scans[i];
         std::cout << "  [" << i << "] " << s.label() << "  ->  " << s.ply_path;
         if (s.has_tilt) std::cout << "   (tilt=" << s.tilt_degrees << " deg)";
+        if (s.handheld)
+            std::cout << "   (handheld capture " << s.capture_index
+                      << (s.has_gravity ? ", imu" : ", no imu") << ")";
         if (s.has_initial_guess) std::cout << "   [auto initial guess]";
         std::cout << "\n";
     }

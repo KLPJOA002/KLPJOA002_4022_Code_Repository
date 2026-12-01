@@ -550,7 +550,7 @@ void FusionSession::solveTagPoses()
     // and less error handed on down the chain.
     std::vector<bool> done(scans_.size(), false);
     done[reference_index_] = true;
-    size_t placed_count = 1, candidates = 1;
+    size_t placed_count = 1, candidates = 1, tilt_constrained = 0;
     for (size_t i = 0; i < scans_.size(); ++i)
         if (i != reference_index_ && !scans_[i].tags.empty() &&
             scans_[i].status != ScanStatus::Excluded) ++candidates;
@@ -590,12 +590,16 @@ void FusionSession::solveTagPoses()
         scan.tag_fit = fit;
         addTags(scan, fit.transform);
         ++placed_count;
+        if (constrain_tilt) ++tilt_constrained;
     }
 
     std::cout << "[tags] " << placed_count << " of " << candidates
               << " scan(s) with tags could be placed from the tags"
-              << (have_up ? " (tilt from the IMU, turn about vertical and position from the tags)"
-                          : " alone") << "\n";
+              << (tilt_constrained == placed_count - 1 && tilt_constrained > 0
+                      ? " (tilt from the IMU, turn about vertical and position from the tags)"
+                      : tilt_constrained > 0
+                      ? " (" + std::to_string(tilt_constrained) + " with tilt from the IMU, the rest 6-DOF)"
+                      : std::string(" (full 6-DOF tag fit)")) << "\n";
 }
 
 // -------------------------------------------------------------------------
@@ -646,6 +650,30 @@ void FusionSession::locateScanTags(ScanState& scan, const PointCloudT& raw) cons
 // -------------------------------------------------------------------------
 void FusionSession::computeCoarseFor(size_t index, const PointCloudT::ConstPtr& map)
 {
+    if (params_.tag_only)
+    {
+        // Tags are the only hypothesis: no seed, no FPFH, no comparison.
+        auto& s = scans_[index];
+        s.coarse_source.clear();
+        s.has_tag_disagreement = false;
+        if (!s.tag_fit.valid)
+        {
+            s.status = ScanStatus::CoarseFailed;
+            std::cerr << "  [!] --tag-only: tags could not place " << s.label()
+                      << " (not enough shared tags, or fit rms above --tag-max-rmse)"
+                         " - left unplaced\n";
+            return;
+        }
+        const AlignmentQuality cov = evaluateAlignment(s.prepared, map, s.tag_fit.transform, params_);
+        s.coarse_transform = s.tag_fit.transform;
+        s.coarse_quality   = scoreAlignment(s.prepared, map, s.tag_fit.transform);
+        s.coarse_source    = "tags";
+        s.status           = ScanStatus::CoarseAligned;
+        std::cout << "  [tags] " << s.label() << ": tag pose used as-is, fit "
+                  << mm(s.tag_fit.rms) << "mm, overlap with map " << pct(cov.inlier_fraction) << "\n";
+        return;
+    }
+
     // What the pipeline does without tags, run unchanged...
     computeGeometricCoarseFor(index, map);
 

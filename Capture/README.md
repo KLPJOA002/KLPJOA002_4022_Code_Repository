@@ -93,7 +93,8 @@ cpp/
     ├── rgb_viewer/            # live RGB preview
     ├── rec_viewer/            # record + live depth/colour preview with IMU stats
     ├── rs_clean/              # clean recorder with live display (recommended)
-    └── rs_marker/             # live AprilTag detection with optional recording + CSV log
+    ├── rs_marker/             # live AprilTag detection with optional recording + CSV log
+    └── rs_handheld/           # handheld capture: one recording, press SPACE to save point clouds
 ```
 
 ## Dependencies
@@ -249,6 +250,45 @@ python3 tools/summarize_markers.py session_detections.csv --top 20
 
 The summary reports which frames had the most markers visible simultaneously
 and recommends the best frame to use.
+
+## rs_handheld — handheld capture
+
+`rs_handheld` is for testing handheld capture from separate viewpoints instead
+of the rig. It records **one continuous session** (depth, colour, accel, gyro)
+and shows the same RGB + tag overlay and colourised depth as `rs_marker`
+(same AprilTag detection code, copied — keep the two in sync by hand if you
+retune detection). Press **SPACE** whenever you want a point cloud from the
+current viewpoint; press **q** to finish and close the recording.
+
+```bash
+./run rs_handheld -D /path/to/output_dir
+./run rs_handheld -D /path/to/output_dir --steady 0     # capture instantly on SPACE
+```
+
+**Steady capture:** SPACE arms a capture. The first frame whose mean gyro rate
+is below `--steady` (default 0.05 rad/s) is saved. If none comes within
+`--steady-timeout` (default 1.5 s), the steadiest frame seen while armed is
+saved instead (`steady_timeout: 1` in its `scan_info.txt`). The overlay shows
+STEADY/MOVING, the gyro rate, depth fill % and decoded tag count.
+
+Also accepts `-r`, `--fps`, `-u`, `-p`, `-nTags`, `-debugTags` (as `rs_marker`).
+
+**Output** (`<dir>/<YYYYMMDD_HHMMSS>/` = `<session>`):
+
+| File | Contents |
+|------|----------|
+| `<session>.db3` | Whole recording — Depth, Color, Accel, Gyro |
+| `<session>_detections.csv` | Tags in every processed frame (rs_marker format) |
+| `imu_stream.csv` | Every accel/gyro sample: `stream,timestamp_ms,frame_number,x,y,z` (device timestamps) |
+| `frames.csv` | Processed frame index → colour/depth device timestamps and frame numbers, gyro rate, depth fill |
+| `scan_info.txt` | Device, streams, intrinsics, options, capture list |
+| `<session>_c<N>/` | One folder per capture: `<session>_c<N>.ply`, `<session>_c<N>_detections.csv` (that frame), `imu_c<N>.csv` (accel/gyro at capture, rs_marker format), `<session>_c<N>_color.png`, `scan_info.txt` |
+
+`frames.csv` and `imu_stream.csv` share the device time base, so the IMU can be
+lined up with any frame for later (live) alignment. The capture folders work
+with `Processing/Crop/crop_pointclouds.py` as-is (intrinsics come from the
+session `.db3`). `fuse_scans --sessions` picks up the `_c<N>` captures, raw or
+cropped (see "Handheld captures" in `Processing/Fuse/README.md`).
 
 ## collect_plys.py — gather outputs across many recordings
 
@@ -487,7 +527,8 @@ cpp/
     ├── rgb_viewer/            # live RGB preview
     ├── rec_viewer/            # record + live depth/colour preview with IMU stats
     ├── rs_clean/              # clean recorder with live display 
-    └── rs_marker/             # live AprilTag detection with optional recording + CSV log
+    ├── rs_marker/             # live AprilTag detection with optional recording + CSV log
+    └── rs_handheld/           # handheld capture: one recording, press SPACE to save point clouds
 ```
 
 ## Adding a new program

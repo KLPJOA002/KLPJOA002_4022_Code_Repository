@@ -46,6 +46,11 @@ struct ScanInput
     int         tilt_degrees = 0;
     bool        has_tilt = false;
 
+    // Handheld capture (rs_handheld <session>_c<N> folder): no rig, so no
+    // rotation group, tilt or initial guess.
+    bool        handheld = false;
+    int         capture_index = 0;
+
     // Accelerometer reading captured alongside this scan's best frame, in
     // the camera's own frame (m/s^2). While stationary this is purely
     // gravity, which pins down two of the three rotation DOF directly:
@@ -165,6 +170,12 @@ struct PipelineParams
     // on the same tags as already placed by earlier scans. It is scored like
     // the others and only wins if it actually fits the surface better.
     bool   use_tag_alignment = false;
+
+    // --tag-only (implies use_tag_alignment). Coarse alignment uses the tag
+    // pose and nothing else: no rig seed, no FPFH, no scoring against them.
+    // A scan with no valid tag fit is left unplaced (coarse-failed) rather
+    // than handed a feature-match pose that may be wrong.
+    bool   tag_only = false;
 
     // Tags two scans must share before a tag pose is attempted. One tag's
     // four corners already fix all six DOF; two make the rotation far better
