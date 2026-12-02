@@ -44,6 +44,8 @@ enum class ReviewAction
                    // the scans the UI marked, if any)
     RerunRefine,   // re-run fine registration
     Back,          // return to the previous review stage
+    FuseNow,       // fuse with the current poses, skipping any stages left
+                   // (e.g. keep the coarse poses when ICP would make them worse)
     Quit,          // abandon interactive review, finish with what we have
 };
 

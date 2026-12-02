@@ -588,6 +588,11 @@ off. With `--tag-align` the tags still win, but every such capture gets flagged
 `tag_disagreement`. `--tag-only` uses only the tag pose and leaves a capture the
 tags can't place as coarse-failed. Don't mix it with a guessed pose.
 
+Sparse captures (e.g. the High Accuracy preset, with many holes) can overlap
+too little for ICP, which then drags a good coarse pose off. Press `k` at the
+coarse review to fuse from the coarse poses, or pass `--no-refine` (with
+`--no-gui` this skips fine registration entirely).
+
 ## Other input modes
 
 Flat list, no folder structure, no known poses:
@@ -775,6 +780,7 @@ A nudged pose becomes the seed for any subsequent ICP run on that scan.
 |---|---|
 | `space` | accept these results, continue to the next stage |
 | `b` | back to the previous review stage |
+| `k` | fuse now with the current poses, skipping the remaining stages (at the coarse review: skip ICP refinement) |
 | `m` | show/hide the on-screen key reference |
 | `q` / `Esc` | stop reviewing; the run finishes with the current results |
 

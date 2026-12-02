@@ -38,6 +38,10 @@
 //   load -> coarse-align (all scans) -> review
 //        -> refine (all scans)       -> review -> fuse
 //
+// Refinement is optional: press k in the coarse review (or pass
+// --no-refine) to fuse straight from the coarse poses. For sparse scans
+// with little overlap ICP can pull a good coarse pose away.
+//
 // Each batch stage processes every scan and reports per-scan alignment
 // error, so you review a whole pass at once instead of deciding scan by
 // scan. From either review stage you can re-run coarse alignment or fine
@@ -153,6 +157,10 @@ void printUsage(const char* prog)
         "  --no-fusion-sor      skip outlier removal on the fused cloud\n"
         "\n"
         "  --no-gui             run every stage straight through, no viewer or review\n"
+        "  --no-refine          skip fine registration (ICP) and fuse from the coarse\n"
+        "                       poses; for sparse scans where ICP drifts. In the viewer,\n"
+        "                       space at the coarse review then fuses (k does this too,\n"
+        "                       without the flag)\n"
         "\n"
         "Register once, fuse many (see README, \"Registering once per session\"):\n"
         "  --save-poses <file>  after registration, write every scan's pose, status and QC\n"
@@ -242,6 +250,7 @@ int main(int argc, char** argv)
     std::vector<std::string> reverse_rotation_sessions;
     std::string save_poses_path, load_poses_path, qc_path, scans_arg;
     bool auto_retry = false;
+    bool no_refine = false;
     size_t auto_retry_max_scans = 12;
     bool review = false;
 
@@ -442,6 +451,10 @@ int main(int argc, char** argv)
         {
             auto_retry_max_scans = static_cast<size_t>(std::stoul(argv[++i]));
         }
+        else if (arg == "--no-refine")
+        {
+            no_refine = true;
+        }
         else if (arg == "--review")
         {
             review = true;
@@ -487,6 +500,10 @@ int main(int argc, char** argv)
     }
     if (!load_poses_path.empty() && auto_retry)
         std::cerr << "  [i] --auto-retry has no effect with --load-poses (nothing is registered)\n";
+    if (no_refine && auto_retry)
+        std::cerr << "  [i] --auto-retry runs after fine registration, so --no-refine skips it\n";
+    if (no_refine && !load_poses_path.empty())
+        std::cerr << "  [i] --no-refine has no effect with --load-poses (nothing is registered)\n";
 
     // Exit code 3 is new; only callers that asked for the new outputs get
     // it, so an existing script that treats any non-zero exit as a failure
@@ -782,11 +799,21 @@ int main(int argc, char** argv)
                     session.printReport("Coarse alignment results:");
                     switch (reviewAt(Stage::CoarseReview))
                     {
-                        case ReviewAction::Continue:    stage = Stage::RefineBatch; break;
+                        case ReviewAction::Continue:
+                            stage = no_refine ? Stage::Fuse : Stage::RefineBatch;
+                            break;
                         case ReviewAction::RerunCoarse:
                         case ReviewAction::Back:        stage = Stage::CoarseBatch; break;
                         case ReviewAction::RerunRefine: stage = Stage::RefineBatch; break;
+                        case ReviewAction::FuseNow:
                         case ReviewAction::Quit:        stage = Stage::Fuse;        break;
+                    }
+                    if (stage == Stage::Fuse)
+                    {
+                        // Fusing from the coarse poses: label the scans here,
+                        // since the refine stage that normally does it is skipped.
+                        std::cout << "[fuse] skipping fine registration; fusing from the coarse poses\n";
+                        session.computeScanQc();
                     }
                     break;
                 }
@@ -832,6 +859,7 @@ int main(int argc, char** argv)
                         case ReviewAction::RerunCoarse: stage = Stage::CoarseBatch;  break;
                         case ReviewAction::RerunRefine: stage = Stage::RefineBatch;  break;
                         case ReviewAction::Back:        stage = Stage::CoarseReview; break;
+                        case ReviewAction::FuseNow:
                         case ReviewAction::Quit:        stage = Stage::Fuse;         break;
                     }
                     break;

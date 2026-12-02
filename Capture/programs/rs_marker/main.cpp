@@ -929,7 +929,7 @@ int main(int argc, char* argv[])
             if (!output_dir.empty()) {
                 std::string session_name = rotation_name + "_a" + std::to_string(angle*side);
                 std::string session_dir  = make_session_dir(rotation_dir, session_name);
-                output_file = session_dir + "/" + session_name + ".db3";
+                output_file = session_dir + "/" + session_name + ".bag";
                 std::cout << "Session : " << session_dir << "\n";
             }
 
@@ -1250,7 +1250,7 @@ int main(int argc, char* argv[])
         }
 
         ctx.pipe.stop();
-        ctx.profile = rs2::pipeline_profile{};  // destroys the recorder → .db3 closed before the next scan
+        ctx.profile = rs2::pipeline_profile{};  // destroys the recorder → .bag closed before the next scan
         if (test_mode) video_writer.release();
 
         //std::this_thread::sleep_for(std::chrono::milliseconds(200)); // let the device release before restart

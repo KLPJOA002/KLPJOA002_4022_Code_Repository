@@ -339,12 +339,14 @@ _intrinsics_cache = {}
 
 
 def find_color_intrinsics(ply_path: Path, input_dir: Path):
-    """Intrinsics from the scan's own .db3, else from any other .db3 in the
+    """Intrinsics from the scan's own .bag/.db3, else from any other one in the
     session (same camera and stream settings), else from a scan_info.txt in
     the scan folder or one of its parents up to input_dir (rs_handheld writes
     them at session level), so cropping works without the recording."""
-    candidates = sorted(ply_path.parent.glob("*.db3"))
-    candidates += [p for p in sorted(input_dir.rglob("*.db3")) if p not in candidates]
+    exts = ("*.bag", "*.db3")
+    candidates = sorted(p for e in exts for p in ply_path.parent.glob(e))
+    candidates += [p for p in sorted(q for e in exts for q in input_dir.rglob(e))
+                   if p not in candidates]
     readers = [(bag, read_color_intrinsics) for bag in candidates]
     folder = ply_path.parent
     while True:

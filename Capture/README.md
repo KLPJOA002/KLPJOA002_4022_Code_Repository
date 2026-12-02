@@ -5,10 +5,13 @@
 
 Follow the [official Intel guide](https://github.com/IntelRealSense/librealsense/blob/master/doc/distribution_linux.md) if you get stuck
 
-**Install version 2.56.x, not the latest.** `rs_marker` records to a `.bag`
-file. librealsense 2.57+ switched `enable_record_to_file` to require the
-newer `.db3` (rosbag2) format — recording will fail with a `db3` error on
-those versions. 2.56.x is the last line that still writes `.bag`.
+**Recording format.** The capture programs record to ROS1 `.bag` files. From
+librealsense 2.58 the file extension picks the format: `.db3` means rosbag2,
+which the Fedora package doesn't include (`BUILD_ROSBAG2=OFF`). Recording or
+playing back a `.db3` file there fails with "Cannot record to .db3 without
+BUILD_ROSBAG2". Recordings made by earlier versions of `rs_marker` and
+`rs_handheld` are named `.db3` but contain ROS1 bags (they start with
+`#ROSBAG V2.0`). Rename them to `.bag` to replay them on 2.58+.
 
 ```bash
 # See available versions and pick a 2.56.x one
@@ -134,9 +137,7 @@ sudo make install
 
 Follow the [official Intel guide](https://github.com/IntelRealSense/librealsense/blob/master/doc/distribution_linux.md) to add the apt repository, then:
 
-**Install version 2.56.x, not the latest** — see the note in
-[Prerequisites](#librealsense2) above for why (librealsense 2.57+ requires
-`.db3` recordings instead of the `.bag` files this codebase uses).
+See the recording-format note in [Prerequisites](#librealsense2) above.
 
 ```bash
 apt-cache madison librealsense2-dev | grep 2.56
@@ -277,7 +278,7 @@ Also accepts `-r`, `--fps`, `-u`, `-p`, `-nTags`, `-debugTags` (as `rs_marker`).
 
 | File | Contents |
 |------|----------|
-| `<session>.db3` | Whole recording — Depth, Color, Accel, Gyro |
+| `<session>.bag` | Whole recording — Depth, Color, Accel, Gyro |
 | `<session>_detections.csv` | Tags in every processed frame (rs_marker format) |
 | `imu_stream.csv` | Every accel/gyro sample: `stream,timestamp_ms,frame_number,x,y,z` (device timestamps) |
 | `frames.csv` | Processed frame index → colour/depth device timestamps and frame numbers, gyro rate, depth fill |
@@ -287,7 +288,7 @@ Also accepts `-r`, `--fps`, `-u`, `-p`, `-nTags`, `-debugTags` (as `rs_marker`).
 `frames.csv` and `imu_stream.csv` share the device time base, so the IMU can be
 lined up with any frame for later (live) alignment. The capture folders work
 with `Processing/Crop/crop_pointclouds.py` as-is (intrinsics come from the
-session `.db3`). `fuse_scans --sessions` picks up the `_c<N>` captures, raw or
+session `.bag`). `fuse_scans --sessions` picks up the `_c<N>` captures, raw or
 cropped (see "Handheld captures" in `Processing/Fuse/README.md`).
 
 ## collect_plys.py — gather outputs across many recordings

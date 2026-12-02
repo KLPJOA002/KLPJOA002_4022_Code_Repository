@@ -71,7 +71,8 @@ FusionVisualizer::FusionVisualizer(const std::string& window_name)
         "[viewer] selected scan: v=show/hide  i=isolate  a=show all  e=exclude/include\n"
         "                        c=re-run coarse  f=re-run fine  n=nudge mode\n"
         "[viewer] all scans:     C=re-run coarse (all)  F=re-run fine (all)\n"
-        "[viewer] stage:         space=continue  b=back  r=reset camera  q/ESC=finish\n"
+        "[viewer] stage:         space=continue  b=back  k=fuse now (skip refine)\n"
+        "                        r=reset camera  q/ESC=finish\n"
         "[viewer] ROI crop:      drag the box, space=confirm, d=use full cloud\n\n";
 }
 
@@ -203,6 +204,9 @@ void FusionVisualizer::onKeyboard(const pcl::visualization::KeyboardEvent& event
     // --- Stage control ---------------------------------------------------
     if (key == "space") { continue_requested_ = true; return; }
     if (key == "b") { back_requested_ = true; return; }
+    // Keep the poses as they stand and fuse: for sparse scans ICP can drift
+    // away from a good coarse pose, so refining is not always an improvement.
+    if (key == "k") { fuse_now_requested_ = true; continue_requested_ = true; return; }
     if (key == "q" || key == "Escape")
     {
         stopped_ = true;
@@ -301,6 +305,7 @@ std::vector<std::string> FusionVisualizer::reviewHelpLines() const
         "ROTATE  t flip this scan's rotation",
         "          direction (and later ones)",
         "STAGE   space continue   b back",
+        "        k fuse now (skip refine)",
         "        m hide help      q finish",
     };
 }
@@ -476,6 +481,7 @@ ReviewAction FusionVisualizer::review(FusionSession& session, Stage stage)
 
     continue_requested_ = false;
     back_requested_ = false;
+    fuse_now_requested_ = false;
     rerun_coarse_all_requested_ = false;
     rerun_refine_all_requested_ = false;
     rerun_coarse_one_requested_ = false;
@@ -628,6 +634,7 @@ ReviewAction FusionVisualizer::review(FusionSession& session, Stage stage)
 
     if (viewer_->wasStopped()) stopped_ = true;
     if (stopped_) return ReviewAction::Quit;
+    if (fuse_now_requested_)         return ReviewAction::FuseNow;
     if (rerun_coarse_all_requested_) return ReviewAction::RerunCoarse;
     if (rerun_refine_all_requested_) return ReviewAction::RerunRefine;
     if (back_requested_)             return ReviewAction::Back;

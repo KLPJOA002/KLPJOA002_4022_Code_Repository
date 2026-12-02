@@ -3,7 +3,7 @@
 // the current viewpoint. All IMU samples are logged for later alignment.
 //
 // Output (<dir>/<YYYYMMDD_HHMMSS>/ = <session>):
-//   <session>.db3                 whole recording (depth, colour, accel, gyro)
+//   <session>.bag                 whole recording (depth, colour, accel, gyro)
 //   <session>_detections.csv      tags in every processed frame
 //   imu_stream.csv                every accel/gyro sample (device timestamps)
 //   frames.csv                    processed frame -> device timestamps / frame numbers
@@ -75,9 +75,9 @@ struct DepthFilters {
         // spatial.set_option(RS2_OPTION_FILTER_SMOOTH_DELTA, 5.f); //threshold for disable low
         // spatial.set_option(RS2_OPTION_FILTER_MAGNITUDE, 1.f); // filter magnitude of 1
 
-        // temporal.set_option(RS2_OPTION_FILTER_SMOOTH_ALPHA, 0.06f); //Set temporal filter to apply long filter windows
-        // temporal.set_option(RS2_OPTION_FILTER_SMOOTH_DELTA, 100.f); //set the delta threshold high to avoid disabbling on smal temporal changes
-        // temporal.set_option(RS2_OPTION_HOLES_FILL, 1.f); //select pixel only if valid in the past 8 frames
+        temporal.set_option(RS2_OPTION_FILTER_SMOOTH_ALPHA, 0.5f); //Set temporal filter to apply long filter windows
+        temporal.set_option(RS2_OPTION_FILTER_SMOOTH_DELTA, 50.f); //set the delta threshold high to avoid disabbling on smal temporal changes
+        temporal.set_option(RS2_OPTION_HOLES_FILL, 1.f); //select pixel only if valid in the past 8 frames
 
         // hole_fill.set_option(RS2_OPTION_HOLES_FILL, 1.f); //set hole filling option to :something
     }
@@ -86,10 +86,10 @@ struct DepthFilters {
     {
         // depth = decimation.process(depth);
         // depth = threshold.process(depth);
-        // depth = to_disparity.process(depth);
+        depth = to_disparity.process(depth);
         // depth = spatial.process(depth);
-        // depth = temporal.process(depth);
-        // depth = to_depth.process(depth);
+        depth = temporal.process(depth);
+        depth = to_depth.process(depth);
         // depth = hole_fill.process(depth);
         return depth.as<rs2::depth_frame>();
     }
@@ -801,7 +801,7 @@ int main(int argc, char* argv[])
 
     const std::string run_ts       = timestamp_str();
     const std::string session_root = make_session_dir(output_dir, run_ts);
-    const std::string bag_file     = session_root + "/" + run_ts + ".db3";
+    const std::string bag_file     = session_root + "/" + run_ts + ".bag";
     const std::string csv_file     = session_root + "/" + run_ts + "_detections.csv";
     const std::string frames_file  = session_root + "/frames.csv";
     const std::string imu_file     = session_root + "/imu_stream.csv";
@@ -1016,7 +1016,7 @@ int main(int argc, char* argv[])
     }
 
     ctx.pipe.stop();
-    ctx.profile = rs2::pipeline_profile{};  // destroys the recorder → .db3 closed
+    ctx.profile = rs2::pipeline_profile{};  // destroys the recorder → .bag closed
     imu.close();
     cv::destroyAllWindows();
 

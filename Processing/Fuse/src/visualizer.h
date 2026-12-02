@@ -118,6 +118,7 @@ private:
     // review(), where it is easy to follow.
     bool continue_requested_ = false;
     bool back_requested_ = false;
+    bool fuse_now_requested_ = false;
     bool rerun_coarse_all_requested_ = false;
     bool rerun_refine_all_requested_ = false;
     bool rerun_coarse_one_requested_ = false;

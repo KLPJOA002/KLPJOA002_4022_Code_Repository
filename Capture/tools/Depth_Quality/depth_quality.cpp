@@ -17,7 +17,7 @@
 //
 // Keys (in any image window): q/Esc end trial, r re-select ROI, s save PNG snapshot
 //
-// Reprocessing: --reprocess PATH replays .db3 recordings made by this tool (a run
+// Reprocessing: --reprocess PATH replays .bag/.db3 recordings made by this tool (a run
 // folder, a trial folder, a single file, or any folder above them). Each trial's
 // settings are read back from its trial_info.txt; flags given on the command line
 // override them. Results go to a new <dir>/<timestamp>_reprocess/ folder that mirrors
@@ -69,7 +69,7 @@ struct TrialSetup {
 
 struct Options {
     std::string output_dir   = "./dq_runs";
-    std::string bag_ext      = ".db3";
+    std::string bag_ext      = ".bag";
     int         duration_sec = 0;
     long long   frame_limit  = 0;
     int         width = 1280, height = 720, fps = 30;
@@ -145,14 +145,14 @@ static void print_usage(const char* prog)
     "      --filters          Evaluate the post-processed depth instead of raw\n"
     "      --min-dist M       Threshold filter min (with --filters, default 0.2)\n"
     "      --max-dist M       Threshold filter max (with --filters, default 3.0)\n"
-    "      --ext EXT          Recording extension (default .db3)\n"
+    "      --ext EXT          Recording extension (default .bag)\n"
     "      -noRecord          Do not record a bag\n"
     "      -noColor           Do not stream colour\n"
     "      -noIMU             Do not stream the accelerometer\n"
     "      --print-every N    Console line every N frames (default 1)\n"
     "      --err-range MM     +/- range of the error-map colours (default 10)\n"
     "\nReprocessing recorded trials (no camera needed):\n"
-    "      --reprocess PATH   Replay the .db3 recordings under PATH (run folder, trial\n"
+    "      --reprocess PATH   Replay the .bag/.db3 recordings under PATH (run folder, trial\n"
     "                         folder, single file or any parent folder; repeatable).\n"
     "                         Each trial reuses the settings in its trial_info.txt;\n"
     "                         any flag above that is also given here overrides them\n"
