@@ -1,166 +1,198 @@
-# Rugosity_Metrics — roughness_scans.py
+# Rugosity_Metrics
 
-Surface-roughness metrics of fused 3D scans of a sediment bed. It's the sibling of
-`../Evaluate/evaluate_scans.py` and reuses its `scan_eval` package (scan loading,
-console log, config files, results table, reference meshes) by putting `../Evaluate`
-on `sys.path`. No reference is needed, but a known part (.stl) can be compared against.
+Measures how rough a scanned surface is. It takes a point cloud (normally the fused cloud from [Fuse](../Fuse/README.md)), turns it into a height map, removes the overall slope or curve of the bed, and reports standard roughness values: height spread, rugosity, slopes, ripple wavelength and direction, and more. Every value goes into one results table, with plots for checking.
 
 ```
-roughness_scans.py [options] scan.ply | dir/ ...
-roughness_scans.py --detrend all --edge-trim-mm 10 --grid-mm 1 Fused_Scans/
-roughness_scans.py --config roughness_config.example.toml --noise-scan flat_plate.ply scans/
-roughness_scans.py --pick-roi --detrend all scan.ply          # draw the evaluated area by hand
-roughness_scans.py --reference part.stl --detrend all aligned_error.ply
-python -m roughness.synthetic ripples.ply          # 1M-point synthetic ripple scan to try it on
+fused scan (.ply)  ──►  roughness_scans.py  ──►  roughness_results.csv   one row per scan and detrend method
+                                                 <run>/                  plots, height maps, full details
 ```
 
-Each scan goes through these stages: `load -> [align] -> orient -> crop/ROI -> detrend -> grid -> metrics -> [validate] -> write`.
+**Where it fits:** the last stage, after [Fuse](../Fuse/README.md) (or the [bulk pipeline](../Bulk_Process_Pipeline/README.md)). It can also compare a scan of a known test object against that object's design file. For that it reuses code from [Evaluate](../Evaluate/README.md).
 
-## Comparing against a known part (.stl)
+---
 
-1. Align the scan to the part with Evaluate: `evaluate_scans.py --reference References/PART.stl scan.ply`.
-   Its `aligned_error.ply` is the scan in the part's frame (metres). Check `overlay.ply`
-   first: if the alignment is wrong, every roughness error is meaningless.
-2. `roughness_scans.py --reference ../Evaluate/References/PART.stl --detrend all <run>/aligned_error.ply`
+## Requirements
 
-With `--reference`:
-* the frame is kept as it is (`--orient none` is the default), so all coordinates are the part's own mm;
-* only the scan over the part's outline (seen from above) is evaluated (`--reference-crop footprint`);
-  `--reference-inset-mm 3` also drops a rim, e.g. the side walls, which a height map can't represent;
-* the mesh is read as a height field: rays cast straight down onto it give z = h(x, y);
-* the reference is sampled onto the scan's own grid and valid cells, then goes through the
-  **same detrend, grid and metric code**. `err_* = scan − reference` therefore compares the same
-  cells with the same processing. If the reference doesn't cover every scan cell (with
-  `--reference-crop none`), the scan is re-detrended and re-evaluated on the overlap minus a one-cell
-  rim (`REFCOVER`), and the scan's own columns still describe its whole area;
-* `reference_comparison.png` shows scan and reference residuals, their difference, and a profile of
-  the **raw** heights. That profile is the alignment check: the two lines should lie on top of each other.
+- The shared Python environment (see the [root README](../../README.md#one-time-setup)): `numpy`, `scipy`, `matplotlib`, `open3d`, `sympy`
+- The `Processing/Evaluate/` folder must be present next to this one. Its code is used directly.
+- For `--pick-roi` and `--adjust` only: a display, and PyQt6 (included in the shared environment) or tkinter
 
-## Moving the scan onto the reference
+## Quick start
 
-The comparison is only meaningful if the scan lines up with the part. Two ways in:
+From `Processing/Rugosity_Metrics/`, with the shared environment active:
 
-* **A raw fused scan** (camera coordinates) with just `--reference part.stl`. It is nowhere near
-  the part, so it is **auto-placed**: levelled on the bed, the thing standing up from the bed is
-  found and centred on the part (base on the bed), every 2° of rotation is tried, then ICP. The log
-  prints the best rotations; a symmetric part may need a 90° turn by hand (`r` in `--adjust`).
-  `--no-auto-place` turns this off.
-* **Evaluate first** (`evaluate_scans.py --height-field ...`), then pass its `aligned_error.ply`, or the
-  raw scan with `--transform <run>/transform.txt`.
+```bash
+python roughness_scans.py --grid-mm 1 --edge-trim-mm 10 --detrend all -o /path/to/results /path/to/fused/
+```
 
-Evaluate (or auto-place) can still pick a wrong pose on symmetric or periodic parts (turned 90°,
-slid half a period, upside down), so the scan can also be moved by hand. The moves are applied
-in this order:
+This processes every `.ply` under `/path/to/fused/`. For each scan it:
 
-| flag | does |
-|---|---|
-| `--transform FILE` | 4×4 scan → reference matrix (Evaluate's or a previous run's `transform.txt`); lets you pass the raw scan |
-| `--flip` | turn the scan over (180° about x through the part's centre) |
-| `--rotate-deg A` | about the vertical axis through the part's centre |
-| `--shift-mm DX,DY,DZ` | translate (negative values work as typed: `--shift-mm -4,3,-1.5`) |
-| `--refine` | match heights, then ICP against the STL. ICP finds the *nearest* fit, so on a periodic part get within half a period first. It is ignored (with a warning) if it makes the fit worse |
-| `--adjust` | a window (needs PyQt6, PyQt5 or GTK, like `--pick-roi`): the scan's height with the part's outline and height contours on top, **scan − reference**, and profiles along x and y (click a map to move them). The status line shows the pose, median/RMS dz, correlation, coverage, the step size and the last key received. Keys: x/y arrows or `i j k l`; z PgUp/PgDn, `w`/`s` or `+`/`-`; rotate `[ ]`, `r` = 90°; step `1 2 3 4` = 0.1 / 1 / 10 / 100 mm (deg capped at 10); `f` flip, `p` auto-place, `a` auto-fit (ICP), `u` undo, `0` reset, `c` rescale colours, Enter accept, Esc cancel. The same actions are buttons along the bottom |
+- uses a 1 mm grid;
+- ignores the outer 10 mm, where fused scans are least reliable;
+- reports results for all four detrend methods.
 
-With a reference, every run checks the final pose and flags `ALIGN` (median |scan z − reference z|
-is large), `UPSIDEDOWN` (heights anti-correlated with the part, or the camera ends up behind it)
-or `ALIGNCOVER` (the scan covers < 50 % of the outline). The stats are in the `align_*` columns.
-The final pose is saved as `<run>/transform.txt` in Evaluate's format. Rerun with
-`--transform <run>/transform.txt` (and none of the move flags), or seed Evaluate with
-`--init-transform <run>/transform.txt --align refine`.
+To draw the area to measure by hand on each scan:
 
-When aligning with Evaluate itself, pass `--height-field` for these parts: without it Evaluate
-doesn't know which side is up and can return an upside-down pose.
+```bash
+python roughness_scans.py --pick-roi --grid-mm 1 --detrend all -o /path/to/results scan.ply
+```
 
-**Mesh repair:** `scan_eval` drops faces on non-manifold edges, and on a part modelled as
-separate shells (pyramids stacked on a base plate, e.g. `PYRAMID_2X2.stl`) it drops real top
-faces, leaving holes. Roughness puts them back for its height field (and warns). Evaluate's own
-reference for such a part still has the holes.
+To try it without real data, make a synthetic ripple scan:
 
-## Choosing the evaluated area
+```bash
+python -m roughness.synthetic ripples.ply
+python roughness_scans.py --detrend all ripples.ply
+```
 
-* `--roi X0,Y0,X1,Y1` and/or `--roi-polygon "x,y;x,y;x,y"` (mm, analysis frame), plus `--edge-trim-mm`.
-* `--pick-roi` opens the whole scan top-down (with the reference outline in orange). Drag a rectangle,
-  or press `p` and click a polygon (click the first vertex to close it). Enter accepts; Esc keeps the
-  whole scan. The choice is printed as the matching flags and saved as `<run>/roi.toml`; rerun
-  exactly with `--config <run>/roi.toml`. It needs a display and a GUI toolkit, which the venv
-  lacks by default: `../Evaluate/.venv/bin/pip install PyQt6` (or `dnf install python3-tkinter`).
-* `roi_preview.png` (always written) shows the whole scan with the evaluated area outlined, for the report.
+---
 
-## Seeing what the detrend does
+## Inputs
 
-* `detrend_explained.png`: the measured surface, each fitted trend (what is removed), each residual
-  (what the metrics see), and a profile cut through all of them (`--profile-y-mm`, default: the middle).
-  If a trend starts following individual bumps, that order is removing real roughness.
-* `detrend_metrics.png`: Sq, rugosity, Sal and dominant wavelength for each method; with a reference
-  the reference's value under the same detrend sits beside it, labelled with the % error.
-* `detrend_comparison.png`: residual maps on one colour scale, plus Sq / Sdr bars.
-
-* **orient** (`--orient plane`, the default without a reference): a robust (sigma-clipped PCA) plane is rotated to +Z, with the normal facing
-  `--sensor-origin` (default: the camera at 0,0,0). The levelled x axis is the scan's x
-  projected onto the plane, and the origin is the plane centroid. The tilt removed is
-  reported. `--orient none` keeps the input frame (the default with `--reference`).
-* **crop**: reference outline, `--roi` / `--roi-polygon` / `--pick-roi` (mm, analysis frame)
-  and `--edge-trim-mm` (distance to the outer border, ignoring interior holes).
-* **detrend**: a polynomial of total degree 1–4 in normalised x, y, fitted with MAD-based
-  sigma-clipping. `--detrend` takes one method, a list or `all`, and every method gets its
-  own CSV row. A `DETREND` flag means a higher order removed a lot of variance over a
-  footprint that is only a few wavelengths long, so it may be fitting real bedforms.
-* **grid**: the mean z per cell. Interior holes ≤ `--max-hole-cells` across are linearly
-  interpolated and counted; larger holes and the exterior stay masked. The auto grid is
-  2 × the point spacing, taken from the point density (√ area per point), not the nearest
-  neighbour: fused (TSDF) clouds come in tight clusters of ~3 points, so their nearest
-  neighbour is a fraction of the real sampling and a grid built on it is mostly empty.
-  `SPARSE` is raised when < 80 % of the footprint's cells are valid or < 80 % of them sit
-  in a complete 2 × 2 quad (`quad_fraction`); below 50 % rugosity / Sdr / Sdq are not meaningful.
-* **Comparing scans: fix the grid.** Rugosity, Sdr, Sdq and the slopes depend on the cell size:
-  a coarse cell averages noise away and measures slope over a longer base. The auto grid
-  follows each scan's density (single captures ≈ 2 mm, fused ≈ 1 mm), so a single and a fused
-  scan land on different grids and are not comparable. Pass one `--grid-mm` to every scan
-  that is compared; a batch with mixed grids prints a warning. On a near-flat bed rugosity is
-  ≈ 1 + Sdq²/2, so it barely moves off 1: report `Sdr_pct` or `Sdq` to separate such scans.
-
-## Conventions worth knowing
-
-| column | meaning |
-|---|---|
-| `Sq_mm` … `Sz_mm`, `Ssk`, `Sku` | ISO 25178 height parameters; `Sv` is positive |
-| `rugosity`, `Sdr_pct` | true area of a 2-triangles-per-quad mesh / projected area; `Sdr = (rugosity-1)·100` |
-| `Sdq`, `slope_mean_deg` | RMS gradient (dimensionless) and mean slope angle |
-| `valid_fraction`, `quad_fraction` | valid cells / footprint (holes and gaps closed); share of valid cells in at least one complete 2 × 2 quad, i.e. what the area and slope metrics see |
-| `point_spacing_mm`, `nn_spacing_mm` | √ area per point (drives the auto grid); median nearest-neighbour distance |
-| `Sal_mm`, `Str` | fastest ACF decay to s = 0.2 (sub-cell interpolated); `Str` = Sal / slowest decay in the central lobe. `Str_bounded` = the lobe reaches the edge of the usable lags, so Str is an upper bound |
-| `dominant_wavelength_mm`, `dominant_direction_deg` | 2D PSD peak; the direction is the **wave vector** (ripple migration axis), 0–180° CCW from +x |
-| `Std_deg` | **lay / crest** direction (wave-vector angle of the angular-spectrum maximum + 90°); resolution is limited by the k-grid (a few degrees) |
-| `anisotropy_ratio` | √(λmin/λmax) of the spectral slope tensor: 1 = isotropic, → 0 = one-directional (same sense as Str) |
-| `psd_slope`, `hurst`, `fractal_dimension` | log-log fit of the radially averaged PSD over `bandwidth_min_mm..bandwidth_max_mm`, using C(q) ∝ q^-2(1+H) and D = 3 − H. The default band includes ripple peaks, so for small-scale texture set `--psd-band-mm 2,20` |
-| `ms_*` | Sq and rugosity in non-overlapping windows (local plane removed) from 4 cells to half the footprint; curves in `multiscale_<method>.csv` |
-| `*_ci95_*`, `n_windows_used`, `bootstrap_Sq_point_mm` | bootstrap over windows of `bootstrap_window_mm` (seeded). It only uses windows ≥ `window_min_valid` valid, so the CI can miss the whole-map Sq on patchy maps; `bootstrap_Sq_point_mm` is the estimate over those same windows |
-| `TRI_mm`, `VRM` | Riley TRI and Sappington VRM over `ruggedness_window_cells` |
-| `Sq_noisecorr_mm`, `Sdq_noisecorr`, `noise_inflated` | `--noise-sigma-mm` is **per point** and is averaged down by points per cell. `--noise-scan` grids a flat-plate scan at the same grid and uses its Sq / Sdq directly |
-| `ref_*`, `err_*`, `err_pct_*` | with `--reference` (.stl/.ply/.obj mesh or height-field .toml): the same metrics on the reference, sampled onto the scan's grid and mask (scan − reference, same cells) |
-| `flags` | warning codes for that row (`SPARSE`, `DETREND`, `NOISE`, `FOOTPRINT`, `NOPEAK`, `HURST`, `BAND`, `NODECAY`, `ALIGN`, …); the full text is in `metrics.json` and `run.log` |
+- One or more `.ply` files, or folders (searched for `.ply` files). Coordinates in metres (`--units` changes this).
+- Optional settings file (`--config`). See `roughness_config.example.toml`. Options given on the command line override it.
 
 ## Outputs
 
-```
-<out>/<run>/metrics.json        everything: parameters, orientation, detrend coefficients,
-                                all metrics per method, curves, warnings, versions + hashes
-<out>/<run>/heightmap_<m>.npy   residual height map, mm, NaN = invalid (geometry in metrics.json)
-<out>/<run>/heightmap_<m>.png, roi_preview.png, detrend_explained.png, detrend_metrics.png,
-            detrend_comparison.png, psd.png, multiscale.png, [reference_comparison.png]
-<out>/<run>/roi.toml            with --pick-roi: the chosen area, reusable with --config
-<out>/<run>/psd_<m>.csv, multiscale_<m>.csv, run.log
-<out>/roughness_results.csv         one row per (scan, method), appended across runs
-<out>/roughness_batch_summary.csv   this batch only
-```
+In the output folder (`-o`, default `roughness_out/`):
 
-## Tests
+| File | Contents |
+|---|---|
+| `roughness_results.csv` | **The main result.** One row per scan per detrend method. New runs are added to the end of this table. |
+| `roughness_batch_summary.csv` | The same rows, for this run only |
+| `<run>/` | One folder per scan, named after the scan file |
 
-```
-cd Rugosity_Metrics && ../Evaluate/.venv/bin/python -m pytest -q tests
-```
+In each `<run>/` folder:
 
-The tests use synthetic surfaces only: polynomial trends over known roughness, sinusoids
-(Sq, Sa, Sdr from arc length, Sal, λ, direction), fractal surfaces (Hurst), white noise,
-holes and edge trim, determinism, the CLI, and validation against Evaluate's egg-carton
-definition.
+| File | Contents |
+|---|---|
+| `roi_preview.png` | The whole scan from above, with the measured area outlined |
+| `heightmap_<method>.png` / `.npy` | The height map after detrending (mm; NaN = no data) |
+| `detrend_explained.png` | The measured surface, what each detrend removed, and what was left |
+| `detrend_metrics.png` | Key values for each detrend method side by side |
+| `detrend_comparison.png` | Height maps of all detrend methods on one colour scale |
+| `psd.png` | Power spectrum: which wavelengths carry the roughness |
+| `multiscale.png` | How roughness changes with the size of the area measured |
+| `metrics.json` | Everything: settings, all values, warnings, software versions |
+| `run.log` | What was printed during the run |
+| `roi.toml` | With `--pick-roi`: the area you drew, to repeat the run exactly |
+
+---
+
+## How it works
+
+1. **Level.** A flat plane is fitted to the whole scan and the scan is rotated so that the plane is horizontal and the camera is above it.
+2. **Crop.** Only the chosen area is kept: the whole scan, minus `--edge-trim-mm` from the border, or the area from `--roi` / `--pick-roi`.
+3. **Detrend.** A smooth surface is fitted and subtracted, so only the roughness is left. Examples of what this removes: an overall tilt, or a gentle bowl shape. Available methods:
+
+   | Method | Removes |
+   |---|---|
+   | `planar` | A tilted flat plane |
+   | `quadratic` | A simple curve (bowl or dome) |
+   | `cubic`, `quartic` | Increasingly wavy large-scale shapes |
+
+   Higher orders remove more of the large-scale shape. On a short bed, they can also start removing real bedforms. `--detrend all` reports every method so you can compare them.
+4. **Grid.** The points are averaged into a regular height map (`--grid-mm` cells). Small holes are filled from their neighbours. Larger holes are left empty.
+5. **Measure.** The values below are computed from the height map.
+
+Details, formulas and validation are in [TECHNICAL.md](TECHNICAL.md).
+
+---
+
+## The main results
+
+All heights and lengths are in millimetres.
+
+| Column | Meaning in plain terms |
+|---|---|
+| `Sq_mm` | **Root-mean-square height:** the typical height of bumps above or below the mean surface. The most common roughness number. |
+| `Sa_mm` | Mean absolute height. Similar to Sq, less affected by a few tall peaks. |
+| `Sz_mm`, `Sp_mm`, `Sv_mm` | Highest peak to deepest pit; highest peak; deepest pit |
+| `Ssk` | Skewness: positive = sharp peaks on a flat base; negative = flat tops with deep pits |
+| `Sku` | Kurtosis: 3 for random roughness; higher = occasional extreme peaks or pits |
+| `rugosity` | **Real surface area ÷ flat area.** 1.0 is perfectly flat. 1.05 means 5 % more surface than a flat bed. |
+| `Sdr_pct` | The same as rugosity, given as % extra area: (rugosity − 1) × 100 |
+| `Sdq`, `slope_mean_deg` | How steep the surface is: RMS slope, and mean slope angle in degrees |
+| `dominant_wavelength_mm` | Spacing of the main ripples |
+| `dominant_direction_deg` | Direction the ripples travel, 0–180° anticlockwise from the scan's x axis |
+| `Std_deg` | Direction the ripple crests run along |
+| `Sal_mm` | Distance over which the surface stops "looking like itself". Short = fine texture; long = broad features. |
+| `Str` | 1 = the same in every direction; close to 0 = strongly directional (ripples) |
+| `hurst`, `fractal_dimension` | How the roughness scales with size (see TECHNICAL.md) |
+| `Sq_ci95_lo_mm`, `Sq_ci95_hi_mm` | 95 % confidence range for Sq |
+| `valid_fraction` | Share of the area that had data |
+| `grid_mm` | Grid cell size used |
+| `flags` | Warning codes for this row; see below |
+
+The full list of columns is in [TECHNICAL.md](TECHNICAL.md#output-columns).
+
+---
+
+## Common options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `-o DIR` | `roughness_out` | Output folder |
+| `--label TEXT` | — | A name for this run, stored in the results table |
+| `--grid-mm MM` | auto | Grid cell size. **Use the same value for every scan you compare.** 1 mm suits fused scans. |
+| `--edge-trim-mm MM` | 0 | Ignore this much of the scan's outer border. 5–15 mm is usual for fused scans. |
+| `--detrend METHODS` | planar | `planar`, `quadratic`, `cubic`, `quartic`, a comma list, or `all` |
+| `--roi X0,Y0,X1,Y1` | whole scan | Rectangle to measure, in mm, in the levelled frame |
+| `--pick-roi` | off | Draw the area by hand (rectangle, or press `p` for a polygon; Enter accepts, Esc uses the whole scan) |
+| `--noise-scan PLY` | — | A scan of a flat plate taken with the same setup. Its roughness is treated as sensor noise and corrected for (`Sq_noisecorr_mm`). |
+| `--config FILE` | — | Settings file |
+| `--reference FILE` | — | Compare with a known object (see below) |
+
+All options: `python roughness_scans.py --help`.
+
+---
+
+## Checking your results
+
+1. **Look at `roi_preview.png`**: is the measured area the area you meant?
+2. **Look at `detrend_explained.png`**: the "removed" panels should be smooth and large-scale. If a trend follows individual ripples, that detrend order is too high for this scan; use a lower one.
+3. **Check `flags`** in the results table:
+
+   | Flag | Meaning | What to do |
+   |---|---|---|
+   | `SPARSE` | Under 80 % of the area has data (below 50 %, rugosity and slopes are unreliable) | Use a larger `--grid-mm`, or check the scan |
+   | `DETREND` | This detrend order removed a lot of the surface on a short bed | Prefer a lower order |
+   | `FOOTPRINT` | The area is fewer than 5 ripple wavelengths across | Wavelength and direction are less reliable |
+   | `NOPEAK` | No clear ripple wavelength | Normal for random roughness |
+   | `NOISE` | The roughness is close to the noise floor | Treat the values as an upper limit |
+   | `ALIGN`, `UPSIDEDOWN`, `ALIGNCOVER` | With `--reference`: the scan doesn't line up with the reference | Fix the alignment before reading the errors |
+
+   The full text of each warning is in `run.log`.
+
+4. **Comparing scans:** only compare rows with the same `grid_mm` and the same `detrend`. A run that mixes grid sizes prints a warning.
+
+---
+
+## Comparing with a known object
+
+If the scanned object has a design file (for example a 3D-printed test surface as `.stl`), the same measurements can be made on the design and compared:
+
+1. Line the scan up with the design using Evaluate:
+   ```bash
+   python ../Evaluate/evaluate_scans.py --height-field --reference ../Evaluate/References/PART.stl scan.ply
+   ```
+   Check its `overlay.ply`: if the alignment is wrong, every comparison is meaningless.
+2. Measure both:
+   ```bash
+   python roughness_scans.py --reference ../Evaluate/References/PART.stl --detrend all <evaluate run>/aligned_error.ply
+   ```
+
+The table gains `ref_*` (the value for the design), `err_*` (scan − design) and `err_pct_*` columns, and `reference_comparison.png` shows both. The profile in that image is the alignment check: the scan and reference lines should lie on top of each other.
+
+Alignment can also be adjusted here by hand with `--adjust`. See [TECHNICAL.md](TECHNICAL.md#moving-the-scan-onto-the-reference) for this and for automatic placement.
+
+---
+
+## Known issues
+
+| Problem | Workaround |
+|---|---|
+| Automatic grid size differs between single and fused scans, so their rugosity can't be compared. | Always set `--grid-mm`. |
+| On a nearly flat bed, rugosity stays very close to 1.0 for all scans. | Compare `Sdr_pct` or `Sdq` instead; they separate such scans better. |
+| `roughness_results.csv` keeps growing across runs and repeat runs add duplicate rows. | Use `--label` to tell runs apart, or a new `-o` folder per study. |
+| `--pick-roi` or `--adjust` says no GUI toolkit is available. | `pip install PyQt6` in the shared environment, or install tkinter (`sudo dnf install python3-tkinter` / `sudo apt install python3-tk`). |
+| The reference comparison is wrong for a symmetric part (turned 90° or shifted by one ripple). | Use `--adjust`, or `--rotate-deg` / `--shift-mm`, then `--refine`. |

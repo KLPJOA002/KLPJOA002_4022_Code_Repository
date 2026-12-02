@@ -1,0 +1,33 @@
+# Shared Python environment for every Python tool in this repository.
+# Python 3.12 or newer.
+#
+#   python3 -m venv .venv
+#   source .venv/bin/activate
+#   pip install -r requirements.txt
+
+# Core (Crop, Bulk_Process_Pipeline, Evaluate, Rugosity_Metrics)
+open3d>=0.19
+numpy>=1.26
+scipy>=1.11
+sympy>=1.12
+matplotlib>=3.8
+
+# Sweeps (Parameter_Sweep, Filter_Sweep, Combination_Sweep)
+pandas>=2.1
+pyarrow>=14
+pyyaml>=6
+tqdm>=4.66
+pyrealsense2>=2.57
+
+# Capture/tools scripts
+opencv-python>=4.8
+rosbags>=0.9
+
+# Optional: exporting implicit reference surfaces to a mesh (Evaluate)
+scikit-image>=0.22
+
+# Optional: interactive area picking and alignment windows (Rugosity_Metrics --pick-roi / --adjust)
+PyQt6>=6.5
+
+# Tests
+pytest>=8

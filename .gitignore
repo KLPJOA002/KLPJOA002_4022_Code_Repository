@@ -1,3 +1,4 @@
+.venv/
 Capture/Recordings/
 Capture/tools/Depth_Quality/dq_runs/
 Processing/Fused_Scans/

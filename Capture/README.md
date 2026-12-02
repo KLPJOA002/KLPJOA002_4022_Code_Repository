@@ -1,554 +1,235 @@
-# cpp — RealSense C++ Programs
-## Prerequisites
+# Capture
 
-### librealsense2
+Records depth and colour from an Intel RealSense D456 camera. For every viewpoint it saves a point cloud, the AprilTags it found, and the camera's motion sensor (IMU) reading.
 
-Follow the [official Intel guide](https://github.com/IntelRealSense/librealsense/blob/master/doc/distribution_linux.md) if you get stuck
+```
+D456 camera (+ tilt mount)  ──►  rs_marker  ──►  session folder
+                                                  ├── recording (.bag)
+                                                  ├── point cloud (.ply)
+                                                  ├── tag detections (.csv)
+                                                  ├── IMU reading (.csv)
+                                                  └── scan settings (scan_info.txt)
+```
 
-**Recording format.** The capture programs record to ROS1 `.bag` files. From
-librealsense 2.58 the file extension picks the format: `.db3` means rosbag2,
-which the Fedora package doesn't include (`BUILD_ROSBAG2=OFF`). Recording or
-playing back a `.db3` file there fails with "Cannot record to .db3 without
-BUILD_ROSBAG2". Recordings made by earlier versions of `rs_marker` and
-`rs_handheld` are named `.db3` but contain ROS1 bags (they start with
-`#ROSBAG V2.0`). Rename them to `.bag` to replay them on 2.58+.
+**Where it fits:** this is the first stage. The session folders it writes go to [Crop](../Processing/Crop/README.md), or straight into the [bulk pipeline](../Processing/Bulk_Process_Pipeline/README.md). The SOP covers the physical setup: rig, tags and lighting.
+
+There are two capture programs:
+
+| Program | Use it for |
+|---|---|
+| `rs_marker` | **Rig scans (the normal case).** The camera sits on the motorised tilt mount. It takes one scan at each tilt angle, then asks you to turn the rig by hand before the next set of tilts. |
+| `rs_handheld` | Handheld scans. One continuous recording; you press SPACE whenever you want a point cloud from the current position. |
+
+---
+
+## Requirements
+
+- Linux (Ubuntu or Fedora)
+- Intel RealSense D456 on a USB 3 port
+- For rig scans: the Arduino tilt mount, connected by USB
+- librealsense2 2.57 or newer
+- OpenCV 4.7 or newer, with the ArUco module
+- g++ (C++17), make, pkg-config
+
+**Ubuntu**
+
+Add Intel's librealsense apt repository first, following [Intel's Linux install guide](https://github.com/IntelRealSense/librealsense/blob/master/doc/distribution_linux.md). Then:
 
 ```bash
-# See available versions and pick a 2.56.x one
-apt-cache madison librealsense2-dev | grep 2.56
-
-# Install that exact version across all the realsense packages
-sudo apt install librealsense2=2.56.5-0~realsense.17055 \
-                  librealsense2-dev=2.56.5-0~realsense.17055 \
-                  librealsense2-utils=2.56.5-0~realsense.17055 \
-                  librealsense2-gl=2.56.5-0~realsense.17055
-
-# Prevent apt from silently upgrading past 2.56.x later
-sudo apt-mark hold librealsense2 librealsense2-dev librealsense2-utils librealsense2-gl
+sudo apt install build-essential pkg-config librealsense2-dev librealsense2-utils libopencv-dev libopencv-contrib-dev
 ```
 
-Check what you have installed with `dpkg -l | grep librealsense2` or
-`rs-enumerate-devices --version`.
-
-### opencv
-```bash
-sudo apt install libopencv-dev
-```
-
-## Check if Realsense installed
-This will open the Realsense Viewer
-```bash
-realsense-viewer
-```
-
-## Simple instructions for rs_marker
-Currently on focus on **rs_marker** program please as this has all the updated settings
-In the cpp folder:
-
-1. Compile the code:
-In the cpp folder:
-```
-make rs_marker
-```
-
-2. Run the code:
-```
-./run rs_marker -n 25 -D /path/to/output_dir
-```
-
-This records 25 frames and puts the following in your output directory.
-
-
-| File | Contents |
-|------|----------|
-| `<YYYYMMDD_HHMMSS>.bag` | Raw sensor frames — Depth, Color, Accel, Gyro |
-| `<YYYYMMDD_HHMMSS>_detections.csv` | One row per detected tag per frame |
-| `<YYYYMMDD_HHMMSS>.ply` | Point cloud of the best frame (most valid depth pixels / fewest holes), fully post-processed |
-| `imu.csv` | Accel + gyro sample captured alongside the best frame |
-
-## Running instructions: just realsense
-```
-/home/aru/agi/3D-SeaIce/cpp/run rs_marker -n 25 -D /home/aru/Documents/validationTests
-```
-
-## Lidar and Realsense
-```
-./run_both.sh
-```
-
-
-## Layout
-
-```
-cpp/
-├── Makefile
-├── run                        # launcher script (handles Ubuntu pthread fix)
-├── include/                   # shared headers
-├── src/                       # shared library sources (compiled once)
-├── tools/
-│   ├── summarize_markers.py   # analyse a detections CSV from rs_marker
-│   ├── marker_points.py       # extract 3D marker positions from a .bag + detections CSV
-│   ├── collect_plys.py        # gather .bag/.ply/detections/imu files across many recordings
-│   ├── plot_imu.py            # per-recording IMU graphs (PNG) + raw sample CSV from a .bag
-│   └── tabulate_data.py       # one-row-per-recording metadata CSV from bag headers + collected files
-└── programs/
-    ├── rs_record/             # record depth + colour to .bag
-    ├── rgb_viewer/            # live RGB preview
-    ├── rec_viewer/            # record + live depth/colour preview with IMU stats
-    ├── rs_clean/              # clean recorder with live display (recommended)
-    ├── rs_marker/             # live AprilTag detection with optional recording + CSV log
-    └── rs_handheld/           # handheld capture: one recording, press SPACE to save point clouds
-```
-
-## Dependencies
-
-### OpenCV (with ArUco support)
-
-`rs_marker` requires OpenCV with the ArUco module. On Ubuntu 22.04 the apt
-package includes it:
+**Fedora**
 
 ```bash
-sudo apt update
-sudo apt install libopencv-dev
+sudo dnf install gcc-c++ make pkgconf librealsense-devel opencv-devel
 ```
 
-Verify ArUco is present after install:
+Check that the camera is visible:
 
 ```bash
-pkg-config --modversion opencv4        # should print 4.x.x
-grep -r aruco /usr/include/opencv4/opencv2/ --include="*.hpp" -l
-```
-
-If ArUco headers are missing (older distros or minimal installs), build
-OpenCV from source with the contrib modules:
-
-```bash
-sudo apt install cmake build-essential libgtk2.0-dev pkg-config
-git clone https://github.com/opencv/opencv.git
-git clone https://github.com/opencv/opencv_contrib.git
-cd opencv && mkdir build && cd build
-cmake .. -DOPENCV_EXTRA_MODULES_PATH=../../opencv_contrib/modules \
-         -DBUILD_EXAMPLES=OFF -DCMAKE_BUILD_TYPE=Release
-make -j$(nproc)
-sudo make install
-```
-
-### librealsense2
-
-Follow the [official Intel guide](https://github.com/IntelRealSense/librealsense/blob/master/doc/distribution_linux.md) to add the apt repository, then:
-
-See the recording-format note in [Prerequisites](#librealsense2) above.
-
-```bash
-apt-cache madison librealsense2-dev | grep 2.56
-sudo apt install librealsense2=2.56.5-0~realsense.17055 \
-                  librealsense2-dev=2.56.5-0~realsense.17055 \
-                  librealsense2-utils=2.56.5-0~realsense.17055 \
-                  librealsense2-gl=2.56.5-0~realsense.17055
-sudo apt-mark hold librealsense2 librealsense2-dev librealsense2-utils librealsense2-gl
+rs-enumerate-devices --compact
 ```
 
 ## Build
 
-```bash
-# Build all programs
-make
-
-# Build one program
-make rs_clean
-make rs_marker
-
-# Clean all build artefacts and binaries
-make clean
-```
-
-Binaries land in `cpp/` alongside the Makefile.
-
-## Run
-
-Use the `./run` script rather than calling binaries directly — it applies a
-pthread fix required on Ubuntu 22.04+ when snap is installed.
+Run from the `Capture/` folder:
 
 ```bash
-./run rs_record                          # record to d455_record.bag for 30 s (defaults)
-./run rs_record my_capture.bag 60        # custom file and duration
-
-./run rgb_viewer                         # live RGB preview — press q to quit
-
-./run rec_viewer                         # record + preview until Ctrl+C
-./run rec_viewer -o capture.bag -d 60    # custom file and duration
-./run rec_viewer --help                  # show all options
-
-./run rs_clean                           # record + preview (recommended recorder)
-./run rs_clean -o session.bag -d 120     # named file, 2-minute capture
-
-./run rs_marker                                      # live AprilTag detection, no recording
-./run rs_marker -o session.bag                       # detect + record bag until Ctrl+C or q
-./run rs_marker -o session.bag -d 60                 # detect + record for 60 s
-./run rs_marker -n 25 -D /path/to/output_dir         # detect for 25 frames, save timestamped bag + CSV
-./run rs_marker --help
+make                 # build every program
+make rs_marker       # or build just one
+make clean           # remove all build output
 ```
 
-Press `q` in any display window or `Ctrl+C` in the terminal to stop programs
-that show a live preview.
+The programs are written into `Capture/` itself, next to the `Makefile`.
 
-## rs_marker — AprilTag detection
+---
 
-`rs_marker` detects **all** AprilTag 36h11 family tags in the live colour
-stream and overlays the results on screen.
+## Quick start: a rig scan
 
-**Flags:**
+From `Capture/`, with the camera and tilt mount plugged in:
 
-| Flag | Description |
-|------|-------------|
-| `-o <file.bag>` | Record to a named bag file |
-| `-D <dir>` | Create a timestamped session dir inside `<dir>` and save bag + CSV there |
-| `-d <seconds>` | Stop after N seconds |
-| `-n <frames>` | Stop after N frames |
-| `-test` | RGB-only mode: stream with marker overlays, save annotated video |
-| `-id` | RGB-only mode: detect all 36h11 tags and log every unique ID seen |
+```bash
+./run rs_marker -D /path/to/data -n 30 -a 20 -s 5
+```
 
-`-o` and `-D` cannot be combined. `-test` and `-id` cannot be combined.
+This does the following:
 
-**Output files with `-D`:**
+1. Creates `/path/to/data/<date_time>/`.
+2. Sends the mount to its home position (0°).
+3. Takes a 30-frame scan at each tilt: 0°, +5°, +10°, +15°, +20°, then −5°, −10°, −15°, −20°.
+4. Returns the mount to 0° and asks you to **turn the rig to the next rotation position and press Enter**. Type `q` then Enter instead to finish.
+5. Repeats the tilt sweep for each rotation.
 
-When `-D <dir>` is given, a session subdirectory `<dir>/<YYYYMMDD_HHMMSS>/` is
-created and both files are written there:
+While it runs, two windows show the colour image with tags outlined and a colourised depth image. Press `q` in a window to end the current scan early.
+
+> **Always pass `-D`.** Without it, the program tries to create the session folder at the root of the file system and fails.
+
+### Quick start: a handheld scan
+
+```bash
+./run rs_handheld -D /path/to/data
+```
+
+Move the camera to a viewpoint, hold it still and press **SPACE** (or `c`). The program waits for a steady frame and then saves it. Repeat for each viewpoint, then press **q** (or Esc) to finish.
+
+---
+
+## Output
+
+### rs_marker
+
+Every run creates one **session**. Each rotation gets its own folder in the session, and each tilt angle gets its own folder in the rotation folder:
+
+```
+/path/to/data/
+└── 20261005_143012/                          session    (date_time the run started)
+    ├── 20261005_143012_r0/                   rotation 0°
+    │   ├── 20261005_143012_r0_a0/            tilt 0°
+    │   ├── 20261005_143012_r0_a5/            tilt +5°
+    │   ├── 20261005_143012_r0_a-5/           tilt −5°
+    │   └── ...
+    ├── 20261005_143012_r45/                  rotation 45°
+    └── ...
+```
+
+The rotation number is the **intended** angle: it goes up by 45 each time you press Enter. Nothing measures the real angle, so turn the rig by the same amount every time.
+
+Each tilt folder (for example `20261005_143012_r0_a5/`) contains:
 
 | File | Contents |
-|------|----------|
-| `<YYYYMMDD_HHMMSS>.bag` | Raw sensor frames — Depth, Color, Accel, Gyro |
-| `<YYYYMMDD_HHMMSS>_detections.csv` | One row per detected tag per frame |
-| `<YYYYMMDD_HHMMSS>.ply` | Point cloud of the best frame (most valid depth pixels / fewest holes), fully post-processed |
-| `imu.csv` | Accel + gyro sample captured alongside the best frame |
+|---|---|
+| `<name>.bag` | The full recording: depth, colour, accelerometer and gyroscope. It can be replayed later. |
+| `<name>.ply` | Point cloud of the best frame in the scan (the frame with the fewest missing depth pixels). Coordinates in metres, with colour. This is the file the rest of the pipeline uses. |
+| `<name>_detections.csv` | One row per tag per frame: tag ID, centre and corner pixel positions, depth at the centre. |
+| `imu_a<tilt>.csv` | Accelerometer (m/s²) and gyroscope (rad/s) reading taken with the best frame. Fuse uses it to measure the true tilt. |
+| `scan_info.txt` | Every setting used for the scan: command line, camera serial number and firmware, lens calibration, all sensor options, tilt angle, best-frame number. |
 
-**Best-frame selection:** in normal mode (not `-test`/`-id`), every depth frame
-is fully post-processed (decimation → disparity → spatial → temporal →
-disparity → hole-filling) and its valid-pixel count is compared against the
-best seen so far. When the run ends, the frame with the fewest remaining
-holes is exported to a `.ply` point cloud (textured with its color frame),
-and the accel/gyro reading captured alongside it is written to `imu.csv`.
+`<name>` is the folder name, for example `20261005_143012_r0_a5`.
 
-**CSV columns:**
+The point clouds are **raw**: no smoothing or hole-filling filters are applied.
+
+### rs_handheld
 
 ```
-timestamp_ms  — ms since program started (matches bag timeline)
-frame         — frame counter
-marker_id     — detected AprilTag ID
-cx, cy        — pixel centre of the tag in the colour frame
-depth_m       — depth at that pixel from the filtered depth frame (metres)
-c0x..c3y      — four corner pixel coordinates (clockwise from top-left)
+/path/to/data/20261005_150210/
+├── 20261005_150210.bag                 whole recording
+├── 20261005_150210_detections.csv      tags in every frame
+├── imu_stream.csv                      every accelerometer/gyroscope sample
+├── frames.csv                          frame number → timestamps, gyro rate, depth fill
+├── scan_info.txt                       settings and a list of captures
+├── 20261005_150210_c1/                 first capture (SPACE press)
+│   ├── 20261005_150210_c1.ply
+│   ├── 20261005_150210_c1_detections.csv
+│   ├── 20261005_150210_c1_color.png
+│   ├── imu_c1.csv
+│   └── scan_info.txt
+└── 20261005_150210_c2/ ...
 ```
 
-Only frames where at least one tag is visible produce rows.
-
-**Analysing results** with the summary tool:
-
-```bash
-python3 tools/summarize_markers.py detections.csv
-python3 tools/summarize_markers.py session_detections.csv --top 20
-```
-
-The summary reports which frames had the most markers visible simultaneously
-and recommends the best frame to use.
-
-## rs_handheld — handheld capture
-
-`rs_handheld` is for testing handheld capture from separate viewpoints instead
-of the rig. It records **one continuous session** (depth, colour, accel, gyro)
-and shows the same RGB + tag overlay and colourised depth as `rs_marker`
-(same AprilTag detection code, copied — keep the two in sync by hand if you
-retune detection). Press **SPACE** whenever you want a point cloud from the
-current viewpoint; press **q** to finish and close the recording.
-
-```bash
-./run rs_handheld -D /path/to/output_dir
-./run rs_handheld -D /path/to/output_dir --steady 0     # capture instantly on SPACE
-```
-
-**Steady capture:** SPACE arms a capture. The first frame whose mean gyro rate
-is below `--steady` (default 0.05 rad/s) is saved. If none comes within
-`--steady-timeout` (default 1.5 s), the steadiest frame seen while armed is
-saved instead (`steady_timeout: 1` in its `scan_info.txt`). The overlay shows
-STEADY/MOVING, the gyro rate, depth fill % and decoded tag count.
-
-Also accepts `-r`, `--fps`, `-u`, `-p`, `-nTags`, `-debugTags` (as `rs_marker`).
-
-**Output** (`<dir>/<YYYYMMDD_HHMMSS>/` = `<session>`):
-
-| File | Contents |
-|------|----------|
-| `<session>.bag` | Whole recording — Depth, Color, Accel, Gyro |
-| `<session>_detections.csv` | Tags in every processed frame (rs_marker format) |
-| `imu_stream.csv` | Every accel/gyro sample: `stream,timestamp_ms,frame_number,x,y,z` (device timestamps) |
-| `frames.csv` | Processed frame index → colour/depth device timestamps and frame numbers, gyro rate, depth fill |
-| `scan_info.txt` | Device, streams, intrinsics, options, capture list |
-| `<session>_c<N>/` | One folder per capture: `<session>_c<N>.ply`, `<session>_c<N>_detections.csv` (that frame), `imu_c<N>.csv` (accel/gyro at capture, rs_marker format), `<session>_c<N>_color.png`, `scan_info.txt` |
-
-`frames.csv` and `imu_stream.csv` share the device time base, so the IMU can be
-lined up with any frame for later (live) alignment. The capture folders work
-with `Processing/Crop/crop_pointclouds.py` as-is (intrinsics come from the
-session `.bag`). `fuse_scans --sessions` picks up the `_c<N>` captures, raw or
-cropped (see "Handheld captures" in `Processing/Fuse/README.md`).
-
-## collect_plys.py — gather outputs across many recordings
-
-Each rs_marker run leaves its `.bag`, `.ply`, `_detections.csv` and `imu.csv`
-buried in its own `<YYYYMMDD_HHMMSS>/` session folder. `collect_plys.py`
-walks a top-level recordings folder (recursively, across any number of
-session subfolders) and gathers those files into flat, per-type output
-folders — handy before batch-processing a day's worth of recordings or
-archiving just the point clouds.
-
-**Default mode — just pass the recordings folder:**
-
-```bash
-python3 tools/collect_plys.py /media/aru/Seagate/roughness/20260714
-```
-
-With no `dst`, this is the common case and needs nothing else: it creates
-two folders next to `src`,
-
-| Folder | Contents |
-|--------|----------|
-| `20260714_collected/ply/` | every `.ply` |
-| `20260714_collected/detections/` | every `_detections.csv` |
-| `20260714_collected/imu/` | every `imu.csv`, renamed `<recording_folder>_imu.csv` |
-| `20260714_raw/` | every `.bag`, flat (no subfolder) |
-
-Equivalent to running:
-
-```bash
-python3 tools/collect_plys.py /media/aru/Seagate/roughness/20260714 /media/aru/Seagate/roughness/20260714_collected --types ply detections imu
-python3 tools/collect_plys.py /media/aru/Seagate/roughness/20260714 /media/aru/Seagate/roughness/20260714_raw       --types bag --flat
-```
-
-**Custom mode — pass an explicit `dst` to control which types and layout:**
-
-```bash
-# Collect everything (bag, ply, detections, imu) into dst/<type>/
-python3 tools/collect_plys.py /media/aru/Seagate/roughness/20260714 /media/aru/Seagate/roughness/20260714_collected
-
-# Collect only .ply and imu.csv
-python3 tools/collect_plys.py /media/aru/Seagate/roughness/20260714 /media/aru/Seagate/roughness/20260714_collected --types ply imu
-
-# Symlink instead of copy (saves disk space, e.g. for a quick look in CloudCompare)
-python3 tools/collect_plys.py /media/aru/Seagate/roughness/20260714 /media/aru/Seagate/roughness/20260714_collected --mode symlink
-
-# Move instead of copy (source files are removed)
-python3 tools/collect_plys.py /media/aru/Seagate/roughness/20260714 /media/aru/Seagate/roughness/20260714_collected --mode move
-
-# Collect just the raw .bag files into a plain folder (no dst/bag/ subfolder)
-python3 tools/collect_plys.py /media/aru/Seagate/roughness/20260714 /media/aru/Seagate/roughness/20260714_raw --types bag --flat
-```
-
-**Flags** (`--types` and `--flat` require an explicit `dst` — omit both, and `dst`, to use default mode):
-
-| Flag | Description |
-|------|-------------|
-| `--types {bag,ply,detections,imu}` | Which file type(s) to collect (default: all four) |
-| `--mode {copy,symlink,move}` | How to place files in dst (default: `copy`) |
-| `--flat` | Write straight into `dst` instead of `dst/<type>/` — use with a single `--types` value |
-| `--prefix-parent` | Always prefix output filenames with `<recording_folder>_`, even for types that aren't normally ambiguous |
-
-`.bag`, `.ply` and `_detections.csv` filenames already embed the recording
-timestamp, so they land in the output folder unchanged unless that would
-collide with another file. `imu.csv` is named identically in every session
-folder, so it is always renamed to `<recording_folder>_imu.csv`.
-
-## marker_points.py — extract 3D marker positions
-
-Pairs each `<collected_dir>/detections/<stem>_detections.csv` with its
-`<raw_dir>/<stem>.bag` (matched by timestamp stem), re-samples depth from the
-bag at each detected marker center, and deprojects into the same depth
-optical frame as the reconstructed `.ply` clouds — for overlay/QC in
-CloudCompare, Open3D, etc., or downstream analysis.
-
-```bash
-python3 tools/marker_points.py /media/aru/Seagate/roughness/20260714_raw /media/aru/Seagate/roughness/20260714_collected
-```
-
-By default (`--format csv`) this writes one file per recording to
-`20260714_collected/marker_csv/<stem>.csv`, with one row per unique
-`marker_id`: `marker_id,x,y,z`, where x/y/z is the per-axis median over all
-of that marker's extracted points in the recording (robust to the rare stray
-bad detection).
-
-```bash
-# One point per detection instead (no aggregation), colored by marker_id —
-# handy to eyeball every detected instance at once.
-python3 tools/marker_points.py /media/aru/Seagate/roughness/20260714_raw /media/aru/Seagate/roughness/20260714_collected --format ply
-# -> 20260714_collected/marker_ply/<stem>.ply
-```
-
-Recordings with no matching `.bag`, or whose detections CSV is empty, are
-reported and skipped — everything else is still processed.
-
-**Example output:**
-
-```
-20260714_120301: 3 unique markers -> 20260714_120301.csv
-20260714_120455: no matching bag in 20260714_raw, skipped
-20260714_120612: 4 unique markers -> 20260714_120612.csv
-
-Done: 2 written, 1 missing bag, 0 empty detections -> 20260714_collected/marker_csv
-```
-
-## plot_imu.py — IMU graphs + CSV per recording
-
-Plays back every `.bag` in a folder (e.g. `<src>_raw/`) and extracts its
-accelerometer/gyroscope motion samples, writing one PNG plot and one raw CSV
-per bag — handy for a quick visual sanity check of IMU data alongside the
-`.ply`/detections outputs.
-
-```bash
-python3 tools/plot_imu.py /media/aru/Seagate/roughness/20260714_raw
-```
-
-With no `--graphs-dir`/`--csv-dir`, this writes two folders next to the bags:
-
-| Folder | Contents |
-|--------|----------|
-| `20260714_raw/imu_graphs/` | `<stem>_imu.png` — stacked accel/gyro-over-time figure, x/y/z per panel |
-| `20260714_raw/imu_total/` | `<stem>_imu.csv` — columns `timestamp_ms,stream,x,y,z`, one row per raw motion sample (`stream` is `accel` or `gyro`), sorted by timestamp |
-
-```bash
-# Write graphs/CSVs elsewhere instead of next to the bags
-python3 tools/plot_imu.py /media/aru/Seagate/roughness/20260714_raw --graphs-dir /tmp/graphs --csv-dir /tmp/imu_csv
-```
-
-Bags with no IMU data at all are reported and skipped — everything else is
-still processed.
-
-**Example output:**
-
-```
-20260714_120301: accel=612 samples, gyro=1224 samples -> 20260714_120301_imu.png, 20260714_120301_imu.csv
-20260714_120455: no IMU data found, skipped
-20260714_120612: accel=598 samples, gyro=1198 samples -> 20260714_120612_imu.png, 20260714_120612_imu.csv
-
-Done: 2 written, 1 with no IMU data -> 20260714_raw/imu_graphs, 20260714_raw/imu_total
-```
-
-## tabulate_data.py — one-row-per-recording metadata table
-
-Assumes `collect_plys.py` default mode has already been run on `src`, so
-`<src>_raw/` and `<src>_collected/{ply,detections,imu}/` exist next to it.
-Reads each `.bag`'s header — no pyrealsense2 or ROS install needed, just the
-[`rosbags`](https://pypi.org/project/rosbags/) package — and cross-references
-`<src>_collected/` for the matching ply/detections/imu file, writing one CSV
-row per recording (`NaN` for anything missing or unreadable).
-
-```bash
-pip install --break-system-packages rosbags   # one-time
-
-python3 tools/tabulate_data.py /media/aru/Seagate/roughness/20260714
-# -> writes /media/aru/Seagate/roughness/20260714_metadata.csv
-
-python3 tools/tabulate_data.py /media/aru/Seagate/roughness/20260714 --out /tmp/meta.csv
-```
-
-**Columns:**
-
-| Column | Source |
-|--------|--------|
-| `Name`, `Start`, `End`, `Duration`, `Size` | bag header + filesystem |
-| `Device`, `Serial`, `Firmware` | `/device_0/info` in the bag |
-| `Depth_Frames`, `Color_Frames` | per-topic message counts |
-| `Depth_FPS`, `Color_FPS` | frame count ÷ duration |
-| `Depth_Res`, `Color_Res` | `camera_info` width×height |
-| `Accel_Samples`, `Gyro_Samples` | per-topic message counts |
-| `marker_csv`, `ply_file`, `imu_csv` | matching filename in `<src>_collected/`, else `NaN` |
-| `num_detections`, `num_unique_markers` | row count / unique `marker_id` count in `marker_csv`, else `NaN` |
-
-A recording that aborted early (e.g. camera disconnected mid-capture) shows
-up clearly this way — e.g. depth frames present but `Color_Frames = NaN`
-(no color stream ever arrived), which is also why `marker_csv`/`ply_file`/
-`imu_csv` are `NaN` for it.
-
-## Running instructions used for tests: 
-```
-/home/aru/agi/3D-SeaIce/cpp/run rs_marker -n 25 -D /home/aru/Documents/validationTests
-```
-
-## Lidar and Realsense
-```
-./run_both.sh
-```
-
-
-## Build
-
-```bash
-# Build all programs
-make
-
-# Build one program
-make rs_marker
-
-# Clean all build artefacts and binaries
-make clean
-```
-
-Binaries land in `cpp/` alongside the Makefile.
-
-## Run
-
-Use the `./run` script rather than calling binaries directly — it applies a
-pthread fix required on Ubuntu 22.04+ when snap is installed.
-
-```bash
-./run rs_marker                                      # live AprilTag detection, no recording
-./run rs_marker -o session.bag                       # detect + record bag until Ctrl+C or q
-./run rs_marker -o session.bag -d 60                 # detect + record for 60 s
-./run rs_marker -n 25 -D /path/to/output_dir         # detect for 25 frames, save timestamped bag + CSV
-./run rs_marker --help
-```
-
-Press `q` in any display window or `Ctrl+C` in the terminal to stop programs
-that show a live preview.
-
-
-## Layout
-
-```
-cpp/
-├── Makefile
-├── run                        # launcher script (handles Ubuntu pthread fix)
-├── include/                   # shared headers
-├── src/                       # shared library sources (compiled once)
-├── tools/
-│   ├── summarize_markers.py   # analyse a detections CSV from rs_marker
-│   ├── marker_points.py       # extract 3D marker positions from a .bag + detections CSV
-│   ├── collect_plys.py        # gather .bag/.ply/detections/imu files across many recordings
-│   ├── plot_imu.py            # per-recording IMU graphs (PNG) + raw sample CSV from a .bag
-│   └── tabulate_data.py       # one-row-per-recording metadata CSV from bag headers + collected files
-└── programs/
-    ├── rs_record/             # record depth + colour to .bag
-    ├── rgb_viewer/            # live RGB preview
-    ├── rec_viewer/            # record + live depth/colour preview with IMU stats
-    ├── rs_clean/              # clean recorder with live display 
-    ├── rs_marker/             # live AprilTag detection with optional recording + CSV log
-    └── rs_handheld/           # handheld capture: one recording, press SPACE to save point clouds
-```
-
-## Adding a new program
-
-1. Create `programs/<name>/main.cpp`
-2. Add `<name>` to the `PROGRAMS` line in the Makefile:
-   ```makefile
-   PROGRAMS := rs_record rgb_viewer rec_viewer rs_clean rs_marker <name>
-   ```
-3. If the program needs extra libraries, add per-program overrides below that line:
-   ```makefile
-   <name>_EXTRA_CFLAGS := $(shell pkg-config --cflags <lib>)
-   <name>_EXTRA_LIBS   := $(shell pkg-config --libs   <lib>)
-   ```
-4. Build and run:
-   ```bash
-   make <name>
-   ./run <name> [args...]
-   ```
-
-The shared library (`src/d456_recorder.cpp`) is available to every program
-automatically via `-Iinclude` and linked into each binary.
+Crop and Fuse accept the capture folders as they are. rs_handheld applies a temporal smoothing filter to the depth before saving, so its point clouds are slightly smoothed.
+
+---
+
+## How it works
+
+1. **Camera setup.** The program applies the depth settings: the visual preset (default `high_density`), depth units of 0.1 mm, and thermal compensation. It then starts depth and colour at 1280×720, 30 fps, plus the motion sensors.
+2. **Live loop.** On each frame it:
+   - lines the depth image up with the colour image, so pixels match;
+   - searches the colour image for AprilTags (family 36h11) and writes each one to the detections file. If fewer tags than expected are found (default 4), it searches again on a copy with the lighting evened out, to cope with sun and shadow;
+   - counts the depth pixels that have a valid reading.
+3. **Best frame.** When the scan ends (after `-n` frames, `-d` seconds, or `q`), the frame with the most valid depth pixels becomes the point cloud. The IMU reading taken with it is saved next to it.
+4. **Tilt sweep.** The tilt mount is driven over USB serial. It steps through 0°, the positive angles, then the negative angles, and returns to 0°.
+5. **Settings record.** `scan_info.txt` is written from the camera's own read-back values, so it shows what was actually in effect.
+
+More detail, including the detection tuning and the mount protocol, is in [TECHNICAL.md](TECHNICAL.md).
+
+---
+
+## Options
+
+### rs_marker
+
+| Option | Default | Meaning |
+|---|---|---|
+| `-D DIR` | — | Folder to create the session in. **Always use this.** |
+| `-n N` | no limit | Frames per scan. 25–30 is typical. |
+| `-d SECONDS` | no limit | Stop each scan after this many seconds instead. |
+| `-a DEG` | 0 | Largest tilt angle (maximum 60). With 0, only the 0° scan is taken. |
+| `-s DEG` | 10 | Tilt step between scans. |
+| `-noTilt` | off | No tilt mount: one scan per rotation, no Arduino needed. |
+| `-nTags N` | 4 | Number of tags you expect to see. Set it to 0 to switch off the second, lighting-corrected search. |
+| `-b START:END` | all frames | Only pick the best frame from frames START to END (counting from 0). Either end may be left out, e.g. `5:`. |
+| `-r WxH` | 1280x720 | Resolution. |
+| `--fps N` | 30 | Frame rate. |
+| `-u METRES` | 0.0001 | Depth units (0.0001 = 0.1 mm). |
+| `-p PRESET` | high_density | `default`, `high_density`, `high_accuracy`, `medium_density`, `hand`, `remove_ir_pattern` |
+| `-debugTags` | off | Draw rejected tag candidates in red on the colour window. |
+| `-id` | off | Tag check only (no depth, nothing saved): lists every tag ID it sees. Useful for checking that the tags are readable. |
+| `-test` | off | Colour only: saves a video with the detected tags drawn on it. |
+| `-h` | | Show the help text. |
+
+### rs_handheld
+
+| Option | Default | Meaning |
+|---|---|---|
+| `-D DIR` | current folder | Folder to create the session in. |
+| `--steady RAD_S` | 0.05 | After SPACE, wait for a frame where the camera turns slower than this. 0 captures immediately. |
+| `--steady-timeout S` | 1.5 | If no frame is steady enough within this time, save the steadiest frame seen. |
+| `-r`, `--fps`, `-u`, `-p`, `-nTags`, `-debugTags` | | Same as rs_marker. |
+
+---
+
+## Checking your results
+
+- **Tags.** In the colour window, decoded tags are outlined in green with their ID. Orange squares are tags that were found but could not be read. Before a session, `./run rs_marker -id -noTilt` shows which tags are readable in the current lighting.
+- **Depth coverage.** The terminal prints `Holes:` (missing depth pixels) every 5 frames. Large numbers mean poor coverage: check the lighting, the distance, or reflections.
+- **Afterwards.** Open a `.ply` in CloudCompare or MeshLab, or with `python ../Processing/view_point_cloud.py file.ply`. In `scan_info.txt`, check `best_valid_pixels` and `tilt_angle_deg`.
+- **Tag summary.** `python tools/summarize_markers.py <name>_detections.csv` reports which frames saw the most tags.
+
+---
+
+## Other programs and scripts
+
+These are not part of the main pipeline. They are kept for testing and for the record.
+
+| Program / script | Purpose |
+|---|---|
+| `depth_quality` (`tools/Depth_Quality/`) | Measures depth accuracy and noise against a flat target. See [TECHNICAL.md](TECHNICAL.md#depth_quality). |
+| `rs_record`, `rec_viewer`, `rs_clean`, `rgb_viewer`, `test_res` | Early recording and preview programs. |
+| `tools/summarize_markers.py` | Summarises a detections CSV. |
+| `tools/collect_plys.py`, `marker_points.py`, `plot_imu.py`, `plot_gyro_outliers.py`, `tabulate_data.py` | Batch helpers written for an earlier folder layout (one folder per recording, `imu.csv`). They don't read the current rotation/tilt layout. |
+| `tools/view_point_cloud.py`, `tools/play_video.py` | Viewers for a `.ply` and for a `-test` video. |
+| `run_both.sh` | Starts a lidar and the camera together. Contains paths for a different machine. |
+
+---
+
+## Known issues
+
+| Problem | Workaround |
+|---|---|
+| Without `-D`, rs_marker fails to create its folder. | Always pass `-D /path/to/data`. |
+| rs_marker stops with "Unable to find Arduino" when no mount is connected. | Use `-noTilt`, or plug in the mount. The mount is found automatically under `/dev/serial/by-id/` by the name "Arduino". |
+| The `filter_chain` line in `scan_info.txt` lists depth filters. | No filters are applied in rs_marker. Ignore that line. rs_handheld does apply a temporal filter. |
+| Recordings made before the switch to `.bag` are named `.db3`. | They are the same format. Rename them to `.bag` to replay them with librealsense 2.58 or newer. |
+| On Ubuntu with snap installed, a program crashes at start with a `pthread` symbol error. | Start it with `LD_PRELOAD=/lib/x86_64-linux-gnu/libpthread.so.0 ./run <program> ...` |
