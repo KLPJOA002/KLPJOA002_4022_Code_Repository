@@ -11,20 +11,20 @@ D456 camera (+ tilt mount)  ──►  rs_marker  ──►  session folder
                                                   └── scan settings (scan_info.txt)
 ```
 
-**Where it fits:** this is the first stage. The session folders it writes go to [Crop](../Processing/Crop/README.md), or straight into the [bulk pipeline](../Processing/Bulk_Process_Pipeline/README.md). The SOP covers the physical setup: rig, tags and lighting.
+**Where it fits:** this is the first stage. The session folders it writes go to [Crop](../Processing/Crop/README.md), or straight into the [bulk pipeline](../Processing/Bulk_Process_Pipeline/README.md).
 
 There are two capture programs:
 
-| Program | Use it for |
+| Program | Description |
 |---|---|
-| `rs_marker` | **Rig scans (the normal case).** The camera sits on the motorised tilt mount. It takes one scan at each tilt angle, then asks you to turn the rig by hand before the next set of tilts. |
-| `rs_handheld` | Handheld scans. One continuous recording; you press SPACE whenever you want a point cloud from the current position. |
+| `rs_marker` | Captures depth scans when camera mounted to the aluminium frame with servo mount. The camera sits on the motorised tilt mount. It takes one scan at each tilt angle, then asks you to turn the rig by hand before the next set of tilts. |
+| `rs_handheld` | Handheld scans. One continuous recording, press SPACE whenever you want to capture a point cloud from the current position. |
 
 ---
 
 ## Requirements
 
-- Linux (Ubuntu or Fedora)
+- Linux (Tested on Ubuntu 24.04.5 LTS and Fedora 45 workstation)
 - Intel RealSense D456 on a USB 3 port
 - For rig scans: the Arduino tilt mount, connected by USB
 - librealsense2 2.57 or newer
@@ -127,7 +127,7 @@ Each tilt folder (for example `20261005_143012_r0_a5/`) contains:
 
 `<name>` is the folder name, for example `20261005_143012_r0_a5`.
 
-The point clouds are **raw**: no smoothing or hole-filling filters are applied.
+Recordings and point clouds are measured without any applied filters.
 
 ### rs_handheld
 
@@ -147,18 +147,16 @@ The point clouds are **raw**: no smoothing or hole-filling filters are applied.
 └── 20261005_150210_c2/ ...
 ```
 
-Crop and Fuse accept the capture folders as they are. rs_handheld applies a temporal smoothing filter to the depth before saving, so its point clouds are slightly smoothed.
-
 ---
 
 ## How it works
 
-1. **Camera setup.** The program applies the depth settings: the visual preset (default `high_density`), depth units of 0.1 mm, and thermal compensation. It then starts depth and colour at 1280×720, 30 fps, plus the motion sensors.
+1. **Camera setup.** The program applies the camera configuration settings: the depth and RGB resolution (default 1280x720), the recording rate (default 30 fps), the visual preset (default `high_density`), depth units (default 0.1 mm), and thermal compensation.
 2. **Live loop.** On each frame it:
-   - lines the depth image up with the colour image, so pixels match;
+   - Aligns depth image to RGB image.
    - searches the colour image for AprilTags (family 36h11) and writes each one to the detections file. If fewer tags than expected are found (default 4), it searches again on a copy with the lighting evened out, to cope with sun and shadow;
    - counts the depth pixels that have a valid reading.
-3. **Best frame.** When the scan ends (after `-n` frames, `-d` seconds, or `q`), the frame with the most valid depth pixels becomes the point cloud. The IMU reading taken with it is saved next to it.
+3. **Best frame.** When the scan ends (after `-n` frames, `-d` seconds, or `q`), the frame with the most valid depth pixels becomes the point cloud. The IMU reading at the time of best frame is saved.
 4. **Tilt sweep.** The tilt mount is driven over USB serial. It steps through 0°, the positive angles, then the negative angles, and returns to 0°.
 5. **Settings record.** `scan_info.txt` is written from the camera's own read-back values, so it shows what was actually in effect.
 
@@ -232,4 +230,4 @@ These are not part of the main pipeline. They are kept for testing and for the r
 | rs_marker stops with "Unable to find Arduino" when no mount is connected. | Use `-noTilt`, or plug in the mount. The mount is found automatically under `/dev/serial/by-id/` by the name "Arduino". |
 | The `filter_chain` line in `scan_info.txt` lists depth filters. | No filters are applied in rs_marker. Ignore that line. rs_handheld does apply a temporal filter. |
 | Recordings made before the switch to `.bag` are named `.db3`. | They are the same format. Rename them to `.bag` to replay them with librealsense 2.58 or newer. |
-| On Ubuntu with snap installed, a program crashes at start with a `pthread` symbol error. | Start it with `LD_PRELOAD=/lib/x86_64-linux-gnu/libpthread.so.0 ./run <program> ...` |
+
