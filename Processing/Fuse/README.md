@@ -52,7 +52,9 @@ From `Processing/Fuse/`, fusing a session that has been through Crop:
 ```bash
 ./build/fuse_scans -o /path/to/fused/20261005_143012.ply \
     --sessions /path/to/cropped/20261005_143012 \
-    --rig-config src/rig_config.example.txt \
+    --scan-voxel 0.0005 \
+    --fusion-cell 0.0005 \
+    --no-roi \
     --tag-align
 ```
 
