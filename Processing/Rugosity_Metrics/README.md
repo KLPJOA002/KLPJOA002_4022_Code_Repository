@@ -191,7 +191,7 @@ Alignment can also be adjusted here by hand with `--adjust`. See [TECHNICAL.md](
 
 | Problem | Workaround |
 |---|---|
-| Automatic grid size differs between single and fused scans, so their rugosity can't be compared. | Always set `--grid-mm`. |
+| Automatic grid size differs between single and fused scans, so their rugosity can't be compared | Always set `--grid-mm`. |
 | On a nearly flat bed, rugosity stays very close to 1.0 for all scans. | Compare `Sdr_pct` or `Sdq` instead; they separate such scans better. |
 | `roughness_results.csv` keeps growing across runs and repeat runs add duplicate rows. | Use `--label` to tell runs apart, or a new `-o` folder per study. |
 | `--pick-roi` or `--adjust` says no GUI toolkit is available. | `pip install PyQt6` in the shared environment, or install tkinter (`sudo dnf install python3-tkinter` / `sudo apt install python3-tk`). |
