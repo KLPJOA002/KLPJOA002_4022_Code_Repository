@@ -1,6 +1,6 @@
 # Crop
 
-Cuts each scan's point cloud down to the area inside the four corner AprilTags. The table, the tags and everything outside the bed are removed, so only the surface you want to measure is left.
+Cuts each scan's point cloud down to the area inside the four corner AprilTags.
 
 ```
 session folder from Capture  ──►  crop_pointclouds.py  ──►  cropped session folder
