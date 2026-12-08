@@ -12,6 +12,13 @@
 #include <ctime>
 #include <set>
 #include <sstream>
+#include <vector>
+#include <memory>
+#include <cmath>
+#include <cerrno>
+#include <cstring>
+#include <cstdio>
+#include <filesystem>
 #include <sys/stat.h>
 #include <stdio.h>
 #include <thread>
@@ -23,7 +30,17 @@ static void signal_handler(int) { g_running = false; }
 static void print_usage(const char* prog)
 {
     std::cout << "Usage: " << prog << " [-o output.bag] [-D output_dir] [-d duration_seconds] [-n frames] [-test] [-id]\n"
+              << "          [-a DEG] [-s DEG] [-noTilt] [-V view_order.txt]\n"
               << "          [-r WxH] [--fps N] [-u depth_units_m] [-p preset] [-b START:END]\n"
+              << "  -a, --angle DEG Largest tilt angle of the default sweep (max 60, default: 0)\n"
+              << "  -s, --step DEG  Tilt step of the default sweep (default: 10)\n"
+              << "                  Default sweep order: 0, +s, +2s .. +a, -s, -2s .. -a\n"
+              << "  -noTilt         No tilt mount: no Arduino needed, every scan at tilt 0\n"
+              << "  -V, --view-order FILE\n"
+              << "                  Rotations and tilts to capture, in order, from a text file.\n"
+              << "                  One rotation per line: '<rotation> [tilt tilt ...]', # = comment.\n"
+              << "                  A line with only a rotation uses the -a/-s sweep. The run ends\n"
+              << "                  after the last line. (default: +45 per rotation until q)\n"
               << "  -o, --output    Record to .bag file (default: no recording)\n"
               << "                  In -test mode: video output path (default: detections_test.mp4)\n"
               << "  -D, --dir       Save bag + CSV into <output_dir>/<YYYYMMDD_HHMMSS>/\n"
@@ -182,20 +199,139 @@ static void start_pipeline(PipelineCtx& ctx, const std::string& output_file, boo
 }
 
 
+// Blocks until a RealSense device is visible to the shared context (e.g. after it
+// was unplugged between rotations). The context tracks hot-plug, so the next
+// start_pipeline() picks up the reconnected device and re-applies all settings.
+// Returns false only if the run was interrupted (Ctrl+C) while waiting.
+static bool wait_for_camera(PipelineCtx& ctx)
+{
+    bool was_missing = false;
+    while (g_running) {
+        size_t n = 0;
+        try { n = ctx.rs_ctx.query_devices().size(); } catch (const rs2::error&) {}
+        if (n > 0) {
+            if (was_missing) {
+                // Freshly enumerated: give the IMU (HID) sensors time to appear too
+                std::cout << "Camera found — letting it settle...\n" << std::flush;
+                std::this_thread::sleep_for(std::chrono::seconds(3));
+            }
+            try {
+                rs2::device d = ctx.rs_ctx.query_devices()[0];
+                if (d.supports(RS2_CAMERA_INFO_USB_TYPE_DESCRIPTOR)) {
+                    const std::string usb = d.get_info(RS2_CAMERA_INFO_USB_TYPE_DESCRIPTOR);
+                    if (usb.empty() || usb[0] != '3')
+                        std::cerr << "WARNING: camera is on USB " << usb << ", not USB 3 — "
+                                  << "depth + colour + IMU may fail to start. Re-plug into a USB 3 port.\n";
+                }
+            } catch (const rs2::error&) { continue; }   // vanished again while settling
+            return true;
+        }
+        if (!was_missing) {
+            std::cerr << "\nCamera not found — (re)connect it. Waiting... (Ctrl+C to stop)\n";
+            was_missing = true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    return false;
+}
+
 static void start_pipeline_retry(PipelineCtx& ctx, const std::string& output_file, bool test_mode,
                                  const CamConfig& cam, int max_attempts = 5)
 {
     for (int attempt = 1; attempt <= max_attempts; ++attempt) {
+        if (!wait_for_camera(ctx)) throw std::runtime_error("interrupted while waiting for the camera");
         try {
             start_pipeline(ctx, output_file, test_mode, cam);
             return;
         } catch (const std::exception& e) {
             std::cerr << "start_pipeline attempt " << attempt << " failed: "
                       << e.what() << " — retrying...\n";
+            // A failure after pipe.start() would leave it running: stop so the retry can start
+            try { ctx.pipe.stop(); } catch (...) {}
+            ctx.profile = rs2::pipeline_profile{};
             std::this_thread::sleep_for(std::chrono::milliseconds(500 * attempt));
         }
     }
     throw std::runtime_error("Failed to start RealSense pipeline after retries");
+}
+
+// ── Rotation / tilt plan ──────────────────────────────────────────────────────
+struct RotationStep {
+    int              rot;     // rotation of the rig (degrees, used in folder names)
+    std::vector<int> tilts;   // tilt angles to scan at this rotation, in order
+};
+
+// The -a/-s sweep: 0, +s, +2s .. +limit, -s, -2s .. -limit
+static std::vector<int> default_sweep(int limit, int step)
+{
+    std::vector<int> t{0};
+    for (int a = step; a <= limit; a += step) t.push_back(a);
+    for (int a = step; a <= limit; a += step) t.push_back(-a);
+    return t;
+}
+
+static std::string tilts_str(const std::vector<int>& tilts)
+{
+    std::string s;
+    for (size_t i = 0; i < tilts.size(); ++i) s += (i ? ", " : "") + std::to_string(tilts[i]);
+    return s;
+}
+
+// View-order file: one rotation per line, "<rotation> [tilt tilt ...]", '#' starts a
+// comment. A line with only a rotation gets the -a/-s sweep. Everything is checked
+// here, before the mount or camera is touched.
+static bool load_view_order(const std::string& path, int sweep_limit, int sweep_step, bool tilt_enabled,
+                            std::vector<RotationStep>& plan, std::string& err)
+{
+    std::ifstream f(path);
+    if (!f.is_open()) { err = "cannot open view-order file '" + path + "'"; return false; }
+
+    std::set<int> seen_rots;
+    std::string   line;
+    int           lineno = 0;
+    while (std::getline(f, line)) {
+        ++lineno;
+        const std::string where = path + ":" + std::to_string(lineno) + ": ";
+        const auto hash = line.find('#');
+        if (hash != std::string::npos) line.erase(hash);
+
+        std::istringstream ss(line);
+        std::vector<int>   nums;
+        std::string        tok;
+        while (ss >> tok) {
+            size_t used = 0;
+            int    v    = 0;
+            try { v = std::stoi(tok, &used); } catch (const std::exception&) { used = 0; }
+            if (used == 0 || used != tok.size()) {
+                err = where + "'" + tok + "' is not a whole number of degrees"; return false;
+            }
+            nums.push_back(v);
+        }
+        if (nums.empty()) continue;
+
+        RotationStep s{nums[0], std::vector<int>(nums.begin() + 1, nums.end())};
+        if (s.tilts.empty()) s.tilts = default_sweep(sweep_limit, sweep_step);
+
+        if (!seen_rots.insert(s.rot).second) {
+            err = where + "rotation " + std::to_string(s.rot) + " is listed twice (each rotation gets one folder)";
+            return false;
+        }
+        std::set<int> seen_tilts;
+        for (int t : s.tilts) {
+            if (std::abs(t) > 60) {
+                err = where + "tilt " + std::to_string(t) + " is outside the mount's -60..60 range"; return false;
+            }
+            if (!tilt_enabled && t != 0) {
+                err = where + "tilt " + std::to_string(t) + " needs the tilt mount, but -noTilt was given"; return false;
+            }
+            if (!seen_tilts.insert(t).second) {
+                err = where + "tilt " + std::to_string(t) + " is listed twice for this rotation"; return false;
+            }
+        }
+        plan.push_back(s);
+    }
+    if (plan.empty()) { err = "view-order file '" + path + "' lists no rotations"; return false; }
+    return true;
 }
 
 // RS2 colour frame → cloned BGR Mat (safe after frame goes out of scope)
@@ -272,7 +408,7 @@ static std::ofstream open_csv(const std::string& path)
 
 // Derives ply path from bag name: "capture.bag" → "capture.ply".
 // Falls back to "best_frame.ply" when not recording.
-static std::string ply_path(const std::string& bag, int angle, int side)
+static std::string ply_path(const std::string& bag)
 {
     if (bag.empty()) return "best_frame.ply";
     auto dot = bag.rfind('.');
@@ -783,10 +919,15 @@ static cv::VideoWriter open_video(const std::string& path, int w, int h, double 
 
 // ─────────────────────────────────────────────────────────────────────────────
 
-int main(int argc, char* argv[])
+// The tilt mount, if used. File scope so main() can still home it after an
+// unexpected error unwinds run().
+static std::unique_ptr<mountSerial> g_serial;
+
+static int run(int argc, char* argv[])
 {
     std::string output_file;
     std::string output_dir;
+    std::string view_order_file;         // -V: rotation / tilt plan
     int         duration_sec  = 0;
     long long   frame_limit   = 0;   // 0 = no limit
     bool        test_mode     = false;
@@ -797,14 +938,10 @@ int main(int argc, char* argv[])
     long long   best_lo       = 0;       // -b: best-frame search range (inclusive)
     long long   best_hi       = -1;      //     -1 = up to the last frame
 
-    std::unique_ptr<mountSerial> serial;
-    char read_buf[30];
-    int angle = 0;
-    int angle_limit = 0;
-    int step = 10;
-    int side = 1;
-    bool flipped = false;
-    bool Enable_Tilt = true;
+    char read_buf[30] = {};
+    int  angle_limit  = 0;
+    int  step         = 10;
+    bool Enable_Tilt  = true;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -820,6 +957,8 @@ int main(int argc, char* argv[])
             angle_limit = std::stoi(argv[++i]);
         else if ((arg == "-s" || arg == "--step") && i + 1 < argc)
             step = std::stoi(argv[++i]);
+        else if ((arg == "-V" || arg == "--view-order") && i + 1 < argc)
+            view_order_file = argv[++i];
         else if (arg == "-test" || arg == "--test")
             test_mode = true;
         else if (arg == "-id" || arg == "--id")
@@ -866,30 +1005,56 @@ int main(int argc, char* argv[])
     std::string cmdline = argv[0];
     for (int i = 1; i < argc; ++i) cmdline += std::string(" ") + argv[i];
 
-    if (angle_limit>60)
-    {
+    if (angle_limit > 60) {
         printf("Input angle too large, set to 60.\n");
         angle_limit = 60;
     }
+    if (angle_limit < 0) angle_limit = -angle_limit;
+    if (step <= 0) step = 1;              // Set step size to 1 if entered value is not positive
+    if (!Enable_Tilt) angle_limit = 0;
 
-    if (Enable_Tilt) {
-        serial = std::make_unique<mountSerial>();
+    // ── Rotation / tilt plan: from the view-order file, else +45 per rotation until q ──
+    std::vector<RotationStep> plan;
+    if (!view_order_file.empty()) {
+        std::string err;
+        if (!load_view_order(view_order_file, angle_limit, step, Enable_Tilt, plan, err)) {
+            std::cerr << "Error: " << err << "\n"; return 1;
+        }
     }
-    else angle_limit = 0;
+    const bool use_plan = !plan.empty();
+    const std::string plan_desc = use_plan ? view_order_file : std::string("none (default: +45 per rotation until q)");
+
+    std::cout << std::string(60, '-') << "\nView order: " << plan_desc << "\n";
+    if (use_plan) {
+        for (const auto& s : plan)
+            std::cout << "  r" << std::setw(4) << s.rot << "   tilts: " << tilts_str(s.tilts) << "\n";
+    } else {
+        std::cout << "  every rotation   tilts: " << tilts_str(default_sweep(angle_limit, step)) << "\n";
+    }
+    std::cout << std::string(60, '-') << "\n";
+
+    if (Enable_Tilt) g_serial = std::make_unique<mountSerial>();
 
     //declare the time of the session
     const std::string run_ts = timestamp_str();
 
-    //make a folder for each session
-    output_dir = output_dir + "/" + run_ts;
-    const std::string session_root = output_dir;  // <session> — holds one folder per rotation
+    // <output_dir>/<run_ts>/ holds one folder per rotation. Without -D nothing is
+    // put in folders (files go to the current directory / -o path, as before).
+    std::string session_root;
+    if (!output_dir.empty()) {
+        session_root = make_session_dir(output_dir, run_ts);
+        std::cout << "Session : " << session_root << "\n";
+        if (use_plan) {
+            std::error_code ec;
+            std::filesystem::copy_file(view_order_file, session_root + "/view_order.txt", ec);
+            if (ec) std::cerr << "Warning: could not copy the view-order file: " << ec.message() << "\n";
+        }
+    }
 
-    //Set step size to 1 if entered value is less than 0
-    if (step<=0) step = 1; 
-
-    if (Enable_Tilt){
+    int current_tilt = 0;   // where the mount is (0 after homing)
+    if (Enable_Tilt) {
         //Return the mount to the home position
-        serial->homeCamera(read_buf); 
+        g_serial->homeCamera(read_buf);
         printf("Received message: %s\n", read_buf);
     }
 
@@ -897,66 +1062,65 @@ int main(int argc, char* argv[])
     std::signal(SIGTERM, signal_handler);
     PipelineCtx ctx;   // one context + pipeline for every scan of the run
 
-
-    int  rotation_index = 0;
-    bool keep_scanning  = true;
+    size_t plan_idx      = 0;     // view-order mode: index into plan
+    int    next_rot      = 0;     // default mode: rotation of the next set
+    bool   keep_scanning = true;
 
     while (keep_scanning && g_running)
     {
-        // Reset the tilt sweep state for this rotation set
-        angle   = 0;
-        side    = 1;
-        flipped = false;
+        const RotationStep rot = use_plan ? plan[plan_idx]
+                                          : RotationStep{next_rot, default_sweep(angle_limit, step)};
 
-        std::string rotation_name = run_ts + "_r" + std::to_string(rotation_index);
+        const std::string rotation_name = run_ts + "_r" + std::to_string(rot.rot);
         std::string rotation_dir;
-        if (!output_dir.empty()) {
+        if (!session_root.empty()) {
             rotation_dir = make_session_dir(session_root, rotation_name);
             std::cout << "Rotation: " << rotation_dir << "\n";
         }
+        std::cout << "Rotation r" << rot.rot << ": " << rot.tilts.size()
+                  << " scan(s), tilts " << tilts_str(rot.tilts) << "\n";
 
-        //start sweep loop here
-        printf("Beginning loop now\n");
-        printf("Number of iterations = %d\n",(2*(angle_limit/step)+1));
-        for (int repetition = 0; repetition<(2*(angle_limit/step)+1);repetition++)
+        for (size_t ti = 0; ti < rot.tilts.size() && keep_scanning && g_running; ++ti)
         {
-            printf("Iteration %d\n",repetition);
+            const int tilt = rot.tilts[ti];
+            printf("Scan %zu/%zu  (rotation %d, tilt %d)\n", ti + 1, rot.tilts.size(), rot.rot, tilt);
 
+            // Move the mount only when needed; never past the requested tilt
+            if (Enable_Tilt && tilt != current_tilt) {
+                g_serial->setCameraAngle(read_buf, tilt);
+                printf("Received message: %s\n", read_buf);
+                current_tilt = tilt;
+            }
 
-            // if (!output_dir.empty() && !output_file.empty()) {
-            //     std::cerr << "Error: -o and -D cannot be used together.\n"; return 1;
-            // }
-            if (!output_dir.empty()) {
-                std::string session_name = rotation_name + "_a" + std::to_string(angle*side);
-                std::string session_dir  = make_session_dir(rotation_dir, session_name);
-                output_file = session_dir + "/" + session_name + ".bag";
+            int  failures  = 0;
+            bool scan_done = false;
+            while (!scan_done && keep_scanning && g_running)
+            {
+            std::string session_dir;
+            if (!rotation_dir.empty()) {
+                std::string session_name = rotation_name + "_a" + std::to_string(tilt);
+                session_dir  = make_session_dir(rotation_dir, session_name);
+                output_file  = session_dir + "/" + session_name + ".bag";
                 std::cout << "Session : " << session_dir << "\n";
             }
 
-        
-        // try {
-        //     ctx = start_pipeline((test_mode || id_mode) ? "" : output_file,
-        //                         test_mode || id_mode);
-        // } catch (const rs2::error& e) {
-        //     std::cerr << "RealSense error: " << e.what() << "\n"; return 1;
-        // }
-        start_pipeline_retry(ctx, (test_mode || id_mode) ? "" : output_file, test_mode || id_mode, cam, 5);
+            try {
 
+        start_pipeline_retry(ctx, (test_mode || id_mode) ? "" : output_file, test_mode || id_mode, cam, 5);
 
         std::string   csv_file = id_mode ? "" : csv_path(test_mode ? "" : output_file);
         std::ofstream csv;
         if (!id_mode) {
             csv = open_csv(csv_file);
-            if (!csv.is_open()) {
-                std::cerr << "Failed to open CSV: " << csv_file << "\n"; return 1;
-            }
+            if (!csv.is_open())
+                throw std::runtime_error("Failed to open CSV: " + csv_file);
         }
 
         // ── Best-frame outputs: only meaningful in normal mode (depth + IMU) ──────
         bool        capture_best = !test_mode && !id_mode;
-        std::string ply_file     = capture_best ? ply_path(output_file,angle,side) : "";
+        std::string ply_file     = capture_best ? ply_path(output_file) : "";
         std::string imu_file     = capture_best
-            ? (output_file.empty() ? "imu_a"+std::to_string(angle*side)+".csv" : dir_of(output_file) + "/imu_a"+std::to_string(angle*side)+".csv")
+            ? (output_file.empty() ? "imu_a"+std::to_string(tilt)+".csv" : dir_of(output_file) + "/imu_a"+std::to_string(tilt)+".csv")
             : "";
         std::string info_file = output_file.empty() ? "scan_info.txt" : dir_of(output_file) + "/scan_info.txt";
         const std::string best_range_str = std::to_string(best_lo) + ":"
@@ -968,9 +1132,8 @@ int main(int argc, char* argv[])
         if (test_mode) {
             vid_file     = video_path(output_file);
             video_writer = open_video(vid_file, cam.width, cam.height, 5.0);
-            if (!video_writer.isOpened()) {
-                std::cerr << "Failed to open video writer: " << vid_file << "\n"; return 1;
-            }
+            if (!video_writer.isOpened())
+                throw std::runtime_error("Failed to open video writer: " + vid_file);
         }
         // ─────────────────────────────────────────────────────────────────────────
         //write the text dialog displaying which mode and the details therein.
@@ -1044,21 +1207,18 @@ int main(int argc, char* argv[])
             }
             if (frame_limit > 0 && frame_count >= frame_limit) break;
 
-            // rs2::frameset frames;
-            // if (!ctx.pipe.poll_for_frames(&frames)) continue;
+            // Throws rs2::error after 5 s without frames (e.g. camera unplugged
+            // mid-scan); the catch below then redoes this scan.
             rs2::frameset frames = ctx.pipe.wait_for_frames();
 
             if (id_mode) {
                 // ── ID mode loop: detect all 36h11 tags, log unique IDs ───────────
-                rs2::video_frame color_frame = frames.get_color_frame(); //get colour frame from realsense 
+                rs2::video_frame color_frame = frames.get_color_frame(); //get colour frame from realsense
                 if (!color_frame) continue;
 
                 cv::Mat color_bgr = to_bgr(color_frame);
                 cv::Mat gray; //convert to grey for detection
                 cv::cvtColor(color_bgr, gray, cv::COLOR_BGR2GRAY);
-                
-                // cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE(2.0, cv::Size(8,8));
-                // clahe->apply(gray,gray);
 
                 std::vector<std::vector<cv::Point2f>> filtered_out;
                 auto detections = detect_all_markers(gray, expected_tags,
@@ -1102,8 +1262,8 @@ int main(int argc, char* argv[])
                 rs2::video_frame color_frame = frames.get_color_frame(); //get colour frame from realsense
                 if (!color_frame) continue;
 
-                cv::Mat color_bgr = to_bgr(color_frame); 
-                cv::Mat gray; 
+                cv::Mat color_bgr = to_bgr(color_frame);
+                cv::Mat gray;
                 cv::cvtColor(color_bgr, gray, cv::COLOR_BGR2GRAY);  //convert to gray for april tag detection
 
                 auto detections = detect_markers(gray);
@@ -1125,7 +1285,7 @@ int main(int argc, char* argv[])
                 // ── Normal mode loop ──────────────────────────────────────────────
                 if (auto a = frames.first_or_default(RS2_STREAM_ACCEL))
                     last_accel = a.as<rs2::motion_frame>().get_motion_data(); //get accelerometer date from frame
-                if (auto g = frames.first_or_default(RS2_STREAM_GYRO)) 
+                if (auto g = frames.first_or_default(RS2_STREAM_GYRO))
                     last_gyro  = g.as<rs2::motion_frame>().get_motion_data(); //get gyro data from frame
 
                 frames = align_to_color.process(frames); // align the depth pixels to colour?
@@ -1143,9 +1303,6 @@ int main(int argc, char* argv[])
                 // ── Marker detection ─────────────────────────────────────────────
                 cv::Mat gray;
                 cv::cvtColor(color_bgr, gray, cv::COLOR_BGR2GRAY); //convert to gray for detection
-
-                //cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE(2.0, cv::Size(8,8));
-                //clahe->apply(gray,gray); //Applied CLAHE after gray conversion to reduce dynamic range of image 
 
                 std::vector<std::vector<cv::Point2f>> filtered_out;
                 auto detections = detect_all_markers(gray, expected_tags,
@@ -1196,7 +1353,7 @@ int main(int argc, char* argv[])
                                 last_accel, last_gyro, holes);
                 }
                 // ─────────────────────────────────────────────────────────────────
-                
+
             }
 
             ++frame_count;
@@ -1224,10 +1381,13 @@ int main(int argc, char* argv[])
             std::ostringstream r;
             r << "mode: " << (id_mode ? "id" : test_mode ? "test" : "normal") << "\n"
               << "session: "        << run_ts << "\n"
-              << "rotation_deg: "   << rotation_index << "\n"
+              << "view_order: "     << plan_desc << "\n"
+              << "rotation_deg: "   << rot.rot << "\n"
+              << "rotation_tilts_deg: " << tilts_str(rot.tilts) << "\n"
               << "tilt_enabled: "   << Enable_Tilt << "\n"
-              << "tilt_angle_deg: " << angle * side << "\n"
+              << "tilt_angle_deg: " << tilt << "\n"
               << "tilt_limit_deg: " << angle_limit << "\ntilt_step_deg: " << step << "\n"
+              << "scan_attempt: "   << failures + 1 << "\n"
               << "duration_limit_s: " << duration_sec << "\nframe_limit: " << frame_limit << "\n"
               << "frames_captured: " << frame_count << "\n"
               << "scan_duration_s: " << std::fixed << std::setprecision(3) << scan_s << "\n"
@@ -1252,8 +1412,6 @@ int main(int argc, char* argv[])
         ctx.pipe.stop();
         ctx.profile = rs2::pipeline_profile{};  // destroys the recorder → .bag closed before the next scan
         if (test_mode) video_writer.release();
-
-        //std::this_thread::sleep_for(std::chrono::milliseconds(200)); // let the device release before restart
 
         double elapsed = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - t_start).count();
@@ -1283,54 +1441,117 @@ int main(int argc, char* argv[])
                 std::cout << "Config  : " << info_file << "\n";
             }
         }
-        frame_count=0;
-        
-        if(Enable_Tilt){
+        std::cout << std::defaultfloat;
 
-            angle += step;
-        
-            if (repetition >= (angle_limit/step) && !flipped)
-            {
-                angle = step;
-                side = -1;
-                flipped = true;
+                scan_done = true;
+            } catch (const std::exception& e) {
+                // Camera lost mid-scan, failed to start, ... Clean up, keep the partial
+                // data under a _failed name, wait for the camera and redo this tilt.
+                ++failures;
+                std::cerr << "\n" << std::string(60, '!') << "\n"
+                          << "Scan r" << rot.rot << " a" << tilt << " failed (attempt "
+                          << failures << "): " << e.what() << "\n";
+                try { ctx.pipe.stop(); } catch (...) {}
+                ctx.profile = rs2::pipeline_profile{};
+
+                std::error_code ec;
+                if (!session_dir.empty() && std::filesystem::is_empty(session_dir, ec) && !ec) {
+                    std::filesystem::remove(session_dir, ec);   // nothing recorded yet
+                    if (ec) { std::cerr << "Could not remove " << session_dir << " — stopping.\n";
+                              keep_scanning = false; break; }
+                } else if (!session_dir.empty()) {
+                    const std::string failed_dir = session_dir + "_failed" + std::to_string(failures);
+                    if (std::rename(session_dir.c_str(), failed_dir.c_str()) == 0) {
+                        std::cerr << "Partial data moved to " << failed_dir << "\n";
+                    } else {
+                        std::cerr << "Could not rename " << session_dir << " ("
+                                  << std::strerror(errno) << ") — stopping.\n";
+                        keep_scanning = false;
+                        break;
+                    }
+                }
+                if (!g_running) break;
+
+                if (failures % 3 == 0) {
+                    std::cout << "This scan has failed " << failures << " times. Check the camera and cable, then\n"
+                              << "press Enter to retry, s + Enter to skip this scan, or q + Enter to finish: "
+                              << std::flush;
+                    std::string ans;
+                    if (!std::getline(std::cin, ans) || (!ans.empty() && (ans[0] == 'q' || ans[0] == 'Q'))) {
+                        keep_scanning = false;
+                        break;
+                    }
+                    if (!ans.empty() && (ans[0] == 's' || ans[0] == 'S')) {
+                        std::cout << "Skipping r" << rot.rot << " a" << tilt << "\n";
+                        break;
+                    }
+                }
+                std::cout << "Retrying this scan once the camera is available...\n";
             }
-            serial->setCameraAngle(read_buf,angle*side);
-            printf("Received message: %s\n", read_buf);
-        }
-        //std::chrono::milliseconds(1000);
+            } // end retry loop
+        } //end tilt loop
 
-        } //end sweep for loop
-
-        // Angle sweep for this rotation is done — return to home before asking
+        // Tilt set for this rotation is done — return to home before asking
         // the user to rotate the mount (rotation is changed manually).
         if (Enable_Tilt) {
-            serial->homeCamera(read_buf);
-            serial->homeCamera(read_buf);
+            g_serial->homeCamera(read_buf);
+            g_serial->homeCamera(read_buf);
             printf("Received message: %s\n", read_buf);
+            current_tilt = 0;
         }
 
-        if (!g_running) break;
+        if (!keep_scanning || !g_running) break;
+
+        std::string next_desc;
+        if (use_plan) {
+            if (plan_idx + 1 >= plan.size()) {
+                std::cout << "\n" << std::string(60, '-') << "\n"
+                          << "All " << plan.size() << " rotations in the view order are done.\n";
+                break;
+            }
+            const RotationStep& nx = plan[plan_idx + 1];
+            next_desc = "r" + std::to_string(nx.rot) + " (tilts: " + tilts_str(nx.tilts) + ")";
+        } else {
+            next_desc = "r" + std::to_string(next_rot + 45)
+                      + " (tilts: " + tilts_str(default_sweep(angle_limit, step)) + ")";
+        }
 
         std::cout << "\n" << std::string(60, '-') << "\n"
-                  << "Completed rotation " << rotation_index << ".\n"
-                  << "Rotate the mount to the next position, then press Enter to "
-                     "continue scanning (or type q + Enter to finish): ";
+                  << "Completed rotation r" << rot.rot << ".\n"
+                  << "Rotate the mount to " << next_desc << ",\n"
+                  << "then press Enter to continue scanning (or type q + Enter to finish): " << std::flush;
         std::string user_line;
-        std::getline(std::cin, user_line);
-        if (!user_line.empty() && (user_line[0] == 'q' || user_line[0] == 'Q')) {
+        if (!std::getline(std::cin, user_line) ||
+            (!user_line.empty() && (user_line[0] == 'q' || user_line[0] == 'Q'))) {
             keep_scanning = false;
         } else {
-            rotation_index += 45;
+            if (use_plan) ++plan_idx;
+            else          next_rot += 45;
+            wait_for_camera(ctx);   // in case it was unplugged while the rig was turned
         }
     } //end rotation while loop
 
     //Return the mount to the home position
-    printf("Returning to home position");
-    if(Enable_Tilt){
-        serial->homeCamera(read_buf);
-        serial->homeCamera(read_buf);
+    printf("Returning to home position\n");
+    if (Enable_Tilt) {
+        g_serial->homeCamera(read_buf);
+        g_serial->homeCamera(read_buf);
         printf("Received message: %s\n", read_buf);
     }
     return 0;
+}
+
+int main(int argc, char* argv[])
+{
+    try {
+        return run(argc, argv);
+    } catch (const std::exception& e) {
+        std::cerr << "\nFatal error: " << e.what() << "\n";
+        if (g_serial) {
+            std::cerr << "Returning the mount to home.\n";
+            char buf[30] = {};
+            g_serial->homeCamera(buf);
+        }
+        return 1;
+    }
 }

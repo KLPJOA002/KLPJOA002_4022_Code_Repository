@@ -1,0 +1,8 @@
+# rs_marker view order: four rotations 45 degrees apart, each with the
+# -a / -s tilt sweep (a line with only a rotation uses the sweep).
+# Run with  ./run rs_marker -D <dir> -n 30 -a 20 -s 10 -V view_orders/default_4rot.txt
+
+0
+45
+90
+135

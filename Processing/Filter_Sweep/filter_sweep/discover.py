@@ -23,7 +23,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-SCAN_DIR = re.compile(r"^(?P<session>\d{8}_\d{6})_r(?P<rot>\d+)_a(?P<tilt>-?\d+)$")
+SCAN_DIR = re.compile(r"^(?P<session>\d{8}_\d{6})_r(?P<rot>-?\d+)_a(?P<tilt>-?\d+)$")
 
 
 @dataclass(frozen=True)

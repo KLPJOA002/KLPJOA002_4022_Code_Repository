@@ -1,0 +1,15 @@
+# rs_marker view order: run with  ./run rs_marker -D <dir> -n 30 -V view_orders/old_compare.txt
+#
+# One rotation per line, in the order you will turn the rig:
+#   <rotation>  [tilt tilt ...]
+# Tilts are scanned in the order written (max +-60). A line with only a
+# rotation uses the -a / -s sweep (0, +s .. +a, -s .. -a). '#' starts a comment.
+#
+# New data: tilt sets at -45 and 135. Old-data comparison: flat scans at all
+# four rotations (-45, 45, 135, 225), 90 degrees apart.
+
+# rotation   tilts
+-45          0 20 -20
+45           0 20 -20
+135          0
+225          0

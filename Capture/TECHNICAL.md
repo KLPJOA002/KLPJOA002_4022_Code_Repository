@@ -51,23 +51,27 @@ Capture/
 ### Run structure
 
 ```
-parse arguments
-connect to the tilt mount (unless -noTilt) and home it
-session = <-D>/<YYYYMMDD_HHMMSS>
-rotation = 0
-loop over rotations:
+parse arguments; load and check the view-order file (-V), print the plan
+connect to the tilt mount (unless -noTilt), wait 2 s for the Arduino reset, home it
+session = <-D>/<YYYYMMDD_HHMMSS>  (copy of the view-order file saved as view_order.txt)
+loop over rotations (view-order lines, or 0, 45, 90, … until q):
     create <session>/<ts>_r<rotation>/
-    for each tilt in the sweep:
-        create <ts>_r<rotation>_a<tilt>/
-        start the camera, recording to <name>.bag
-        frame loop until -n frames, -d seconds or 'q'
-        export the best frame to <name>.ply and imu_a<tilt>.csv
-        write scan_info.txt (read back from the live device)
-        stop the camera (this closes the .bag)
-        move the mount to the next tilt
+    for each tilt of this rotation:
+        move the mount to the tilt (only if it is not already there)
+        repeat until the scan succeeds:
+            create <ts>_r<rotation>_a<tilt>/
+            wait for the camera; start it, recording to <name>.bag
+            frame loop until -n frames, -d seconds or 'q'
+            export the best frame to <name>.ply and imu_a<tilt>.csv
+            write scan_info.txt (read back from the live device)
+            stop the camera (this closes the .bag)
+            on any error: stop the camera, rename the folder to _failed<N>
+            (or delete it if empty), then retry; every 3rd failure asks retry/skip/quit
     home the mount
-    prompt: Enter = next rotation (rotation += 45), q = finish
+    last view-order line → finish; otherwise prompt for the next rotation
+    (Enter = continue, q = finish), then wait for the camera
 home the mount
+(an unexpected error anywhere homes the mount before exiting)
 ```
 
 ### Tilt sweep order
@@ -78,11 +82,11 @@ With limit `A` (`-a`, capped at 60) and step `s` (`-s`, minimum 1), the number o
 0, +s, +2s, …, +⌊A/s⌋·s,  −s, −2s, …, −⌊A/s⌋·s
 ```
 
-After the last scan the mount is homed (sent to 0°) twice. With `-noTilt` the limit is forced to 0, so each rotation has a single scan at `a0`.
+This is the default for every rotation, and for view-order lines that give only a rotation. A view-order line with tilts uses those, in the order written. Each tilt is sent to the mount just before its scan, so the mount never goes beyond the requested tilts. After the last scan the mount is homed (sent to 0°) twice. With `-noTilt` the limit is forced to 0, so each rotation has a single scan at `a0`, and a view-order file with non-zero tilts is rejected.
 
 ### Rotation
 
-The rig is rotated by hand. The program only counts presses of Enter. `rotation_index` starts at 0 and goes up by 45 on each press, and it is used in the folder name (`_r0`, `_r45`, `_r90`, …) and written to `scan_info.txt` as `rotation_deg`. The real direction and size of each turn is not recorded. Fuse works the direction out from the data (see [Fuse TECHNICAL.md](../Processing/Fuse/TECHNICAL.md)).
+The rig is rotated by hand. Without `-V` the program only counts presses of Enter: the rotation starts at 0 and goes up by 45 on each press. With `-V` the rotations come from the view-order file, in its order, and may be negative (`_r-45`). The rotation is used in the folder name (`_r0`, `_r45`, `_r-45`, …) and written to `scan_info.txt` as `rotation_deg`, along with `view_order` and `rotation_tilts_deg`. The real direction and size of each turn is not recorded. Fuse works the direction out from the data (see [Fuse TECHNICAL.md](../Processing/Fuse/TECHNICAL.md)).
 
 ### Camera configuration
 
@@ -93,7 +97,7 @@ The rig is rotated by hand. The program only counts presses of Enter. `rotation_
 3. Enables depth (Z16), colour (RGB8), accelerometer and gyroscope. Recording is `cfg.enable_record_to_file(<name>.bag)`.
 4. Registers a notification callback on every sensor. In librealsense 2.57 a recorder installs its own notification lambda and only removes it on teardown if a user callback exists. Without one, the lambda outlives the recorder and a later notification crashes the program. Registering a callback avoids this.
 5. Reads back the depth scale after start and re-applies the settings if it doesn't match.
-6. Retries the start up to 5 times, with a back-off of 0.5·attempt seconds.
+6. Retries the start up to 5 times, with a back-off of 0.5·attempt seconds. Before each attempt `wait_for_camera()` blocks until a device is visible, so a camera unplugged between rotations is picked up again when it is plugged back in. The shared context tracks hot-plug, and the settings are re-applied to the new device (a replugged camera loses them). After a reconnect it waits 3 s for the IMU to enumerate and warns if the USB type is not 3.x.
 
 ### Frame loop (normal mode)
 
@@ -212,7 +216,7 @@ Accelerometer in m/s², gyroscope in rad/s, in the IMU's own axes. These are the
 
 | Section | Contents |
 |---|---|
-| (top) | `written`, `command`, `mode`, `session`, `rotation_deg`, `tilt_enabled`, `tilt_angle_deg`, `tilt_limit_deg`, `tilt_step_deg`, limits, `frames_captured`, `scan_duration_s`, file paths, `best_range`, `best_frame`, `best_timestamp_ms`, `best_valid_pixels` |
+| (top) | `written`, `command`, `mode`, `session`, `view_order`, `rotation_deg`, `rotation_tilts_deg`, `tilt_enabled`, `tilt_angle_deg`, `tilt_limit_deg`, `tilt_step_deg`, `scan_attempt`, limits, `frames_captured`, `scan_duration_s`, file paths, `best_range`, `best_frame`, `best_timestamp_ms`, `best_valid_pixels` |
 | `# requested` | resolution, preset, depth units asked for |
 | `# device` | every `rs2_camera_info` field (name, serial, firmware, USB type, …) |
 | `# streams (actual)` | format, rate and size of each stream, and the intrinsics: `stream.Color.intrinsics: fx=… fy=… ppx=… ppy=… model=… coeffs=…` |
@@ -387,9 +391,9 @@ These scripts were written for the earlier layout, where each recording was one 
 
 | # | Limitation |
 |---|---|
-| 1 | rs_marker without `-D` builds the session path as `/<timestamp>` and fails to create it. |
+| 1 | rs_marker without `-D` writes its files to the current folder with no session folders. |
 | 2 | Tilt is on by default. Without an Arduino the program stops at start-up unless `-noTilt` is given. |
-| 3 | Rotation is not measured. The `_r` number is a count of Enter presses × 45, whatever the real turn was. |
+| 3 | Rotation is not measured. The `_r` number is the planned rotation (Enter presses × 45, or the view-order file), whatever the real turn was. |
 | 4 | The mount reply is not checked and the program doesn't confirm that movement has finished before the next scan starts. |
 | 5 | The `filter_chain` line in `scan_info.txt` lists filters that are not applied. |
 | 6 | rs_marker and rs_handheld each have their own copy of the detection code. |

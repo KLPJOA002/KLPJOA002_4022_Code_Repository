@@ -83,7 +83,36 @@ This does the following:
 
 While it runs, two windows show the colour image with tags outlined and a colourised depth image. Press `q` in a window to end the current scan early.
 
-> **Always pass `-D`.** Without it, the program tries to create the session folder at the root of the file system and fails.
+> **Pass `-D`** to keep a scan session in folders. Without it, files go to the current folder (fine for `-id` / `-test`).
+
+### Choosing rotations and tilts: view-order files
+
+To fix which rotations are taken, in which order, and which tilts each one gets, put them in a text file and pass it with `-V` (`--view-order`):
+
+```bash
+./run rs_marker -D /path/to/data -n 30 -V view_orders/old_compare.txt
+```
+
+```
+# rotation   tilts (scanned in this order)
+-45          0 20 -20
+45           0
+135          0 20 -20
+225          0
+```
+
+- One rotation per line, in the order you will turn the rig. The first number is the rotation (used in the folder name, e.g. `_r-45`), the rest are the tilts.
+- A line with only a rotation gets the `-a` / `-s` sweep.
+- `#` starts a comment. Tilts must be within ±60°. A rotation, or a tilt within one rotation, may only appear once.
+- The prompt between rotations tells you which rotation comes next, and the run ends by itself after the last line.
+- The file is checked before anything moves, and errors give the line number. A copy is saved in the session folder as `view_order.txt`.
+
+Examples are in `view_orders/`: `old_compare.txt` (tilt sets at −45° and 135° plus flat scans at all four rotations, to compare with the old 4-rotation data) and `default_4rot.txt`.
+
+### If the camera is unplugged
+
+- **Between rotations** (at the "rotate the mount" prompt): plug it back in and press Enter. The program waits until the camera is back, lets it settle, re-applies all settings and continues. It warns if the camera came back on a USB 2 port.
+- **During a scan**: the scan fails after about 5 s without frames. Its partial data is renamed to `<scan>_failed1` (or deleted if nothing was written), and the same tilt is scanned again once the camera is back. After 3 failures of one scan you are asked to retry, skip it (`s`) or finish (`q`).
 
 ### Quick start: a handheld scan
 
@@ -113,7 +142,7 @@ Every run creates one **session**. Each rotation gets its own folder in the sess
     └── ...
 ```
 
-The rotation number is the **intended** angle: it goes up by 45 each time you press Enter. Nothing measures the real angle, so turn the rig by the same amount every time.
+The rotation number is the **intended** angle: it goes up by 45 each time you press Enter, or comes from the view-order file (`-V`). Nothing measures the real angle, so turn the rig by exactly the planned amount.
 
 Each tilt folder (for example `20261005_143012_r0_a5/`) contains:
 
@@ -170,12 +199,13 @@ More detail, including the detection tuning and the mount protocol, is in [TECHN
 
 | Option | Default | Meaning |
 |---|---|---|
-| `-D DIR` | — | Folder to create the session in. **Always use this.** |
+| `-D DIR` | — | Folder to create the session in. Use it for every real scan session. |
 | `-n N` | no limit | Frames per scan. 25–30 is typical. |
 | `-d SECONDS` | no limit | Stop each scan after this many seconds instead. |
 | `-a DEG` | 0 | Largest tilt angle (maximum 60). With 0, only the 0° scan is taken. |
 | `-s DEG` | 10 | Tilt step between scans. |
 | `-noTilt` | off | No tilt mount: one scan per rotation, no Arduino needed. |
+| `-V FILE` | — | View-order file: rotations and their tilts, in order (see above). Without it, rotations go 0, 45, 90, … until you type `q`. |
 | `-nTags N` | 4 | Number of tags you expect to see. Set it to 0 to switch off the second, lighting-corrected search. |
 | `-b START:END` | all frames | Only pick the best frame from frames START to END (counting from 0). Either end may be left out, e.g. `5:`. |
 | `-r WxH` | 1280x720 | Resolution. |
@@ -226,8 +256,7 @@ These are not part of the main pipeline. They are kept for testing and for the r
 
 | Problem | Workaround |
 |---|---|
-| Without `-D`, rs_marker fails to create its folder. | Always pass `-D /path/to/data`. |
-| rs_marker stops with "Unable to find Arduino" when no mount is connected. | Use `-noTilt`, or plug in the mount. The mount is found automatically under `/dev/serial/by-id/` by the name "Arduino". |
+| rs_marker stops with a "Fatal error … /dev/serial/by-id" message when no mount is connected. | Use `-noTilt`, or plug in the mount. The mount is found automatically under `/dev/serial/by-id/` by the name "Arduino". |
 | The `filter_chain` line in `scan_info.txt` lists depth filters. | No filters are applied in rs_marker. Ignore that line. rs_handheld does apply a temporal filter. |
 | Recordings made before the switch to `.bag` are named `.db3`. | They are the same format. Rename them to `.bag` to replay them with librealsense 2.58 or newer. |
 

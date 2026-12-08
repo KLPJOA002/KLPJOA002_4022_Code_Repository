@@ -89,7 +89,10 @@ mountSerial::mountSerial() {
       close(serial_port);
   }
 
-  // ToDo: Clear buffer
+  // Opening the port resets most Arduinos: wait for the bootloader to hand over
+  // so the first command (home) isn't lost, then drop any boot chatter.
+  std::this_thread::sleep_for(std::chrono::seconds(2));
+  tcflush(serial_port, TCIOFLUSH);
 
 }
 
